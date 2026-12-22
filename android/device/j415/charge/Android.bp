@@ -1,0 +1,12 @@
+// Charge limit HAL for Apple silicon Macs (asahi macsmc-power): serves
+// com.android.desktop.power.IDesktopPowerChargeControl/default.
+cc_binary {
+    name: "vendor.inquiline.charge-control",
+    relative_install_path: "hw",
+    vendor: true,
+    srcs: ["charge_control.c"],
+    shared_libs: ["libbinder_ndk", "liblog"],
+    cflags: ["-Wall", "-Wextra", "-Wno-unused-parameter"],
+    init_rc: ["vendor.inquiline.charge-control.rc"],
+    vintf_fragments: ["vendor.inquiline.charge-control.xml"],
+}

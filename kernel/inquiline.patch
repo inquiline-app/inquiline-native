@@ -1,0 +1,2842 @@
+diff --git a/arch/arm64/boot/dts/apple/t8112-j415.dts b/arch/arm64/boot/dts/apple/t8112-j415.dts
+index 7dfd891fd..308e78823 100644
+--- a/arch/arm64/boot/dts/apple/t8112-j415.dts
++++ b/arch/arm64/boot/dts/apple/t8112-j415.dts
+@@ -28,7 +28,6 @@ led-controller {
+ 		compatible = "pwm-leds";
+ 		led-0 {
+ 			pwms = <&fpwm1 0 40000>;
+-			label = "kbd_backlight";
+ 			function = LED_FUNCTION_KBD_BACKLIGHT;
+ 			color = <LED_COLOR_ID_WHITE>;
+ 			max-brightness = <255>;
+diff --git a/arch/arm64/boot/dts/apple/t8112.dtsi b/arch/arm64/boot/dts/apple/t8112.dtsi
+index 8ae55040a..adc3e4188 100644
+--- a/arch/arm64/boot/dts/apple/t8112.dtsi
++++ b/arch/arm64/boot/dts/apple/t8112.dtsi
+@@ -1571,6 +1571,14 @@ aop_als: als {
+ 			las {
+ 				compatible = "apple,t8112-aop-las", "apple,aop-las";
+ 			};
++
++			accel {
++				compatible = "apple,t8112-aop-accel", "apple,aop-accel";
++			};
++
++			gyro {
++				compatible = "apple,t8112-aop-gyro", "apple,aop-gyro";
++			};
+ 		};
+ 
+ 		mtp: mtp@24e400000 {
+diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
+index 85d8302d3..3ca8a0c57 100644
+--- a/drivers/gpu/drm/apple/apple_drv.c
++++ b/drivers/gpu/drm/apple/apple_drv.c
+@@ -100,6 +100,14 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
+ 			":0x%x in oob_hotplug event\n", (u32)status);
+ }
+ 
++static void apple_crtc_poff_work(struct work_struct *work)
++{
++	struct apple_crtc *apple_crtc =
++		container_of(to_delayed_work(work), struct apple_crtc, poff_work);
++	dev_dbg(apple_crtc->base.dev->dev, "deferred DCP power-off\n");
++	dcp_poweroff(apple_crtc->dcp);
++}
++
+ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
+ 				     struct drm_atomic_commit *commit)
+ {
+@@ -108,7 +116,10 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
+ 
+ 	if (crtc_state->active_changed && crtc_state->active) {
+ 		struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+-		dcp_poweron(apple_crtc->dcp);
++		if (cancel_delayed_work_sync(&apple_crtc->poff_work))
++			dev_dbg(crtc->dev->dev, "kept DCP powered across off/on\n");
++		else
++			dcp_poweron(apple_crtc->dcp);
+ 		/* Force the CTM to be set on first swap */
+ 		crtc_state->color_mgmt_changed = true;
+ 	}
+@@ -125,7 +136,7 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
+ 
+ 	if (crtc_state->active_changed && !crtc_state->active) {
+ 		struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+-		dcp_poweroff(apple_crtc->dcp);
++		schedule_delayed_work(&apple_crtc->poff_work, msecs_to_jiffies(1000));
+ 	}
+ 
+ 	if (crtc->state->event && !crtc->state->active) {
+@@ -315,6 +326,8 @@ static int apple_probe_per_dcp(struct device *dev,
+ 	 * knows what to do with overlays.
+ 	 */
+ 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
++	if (crtc)
++		INIT_DELAYED_WORK(&crtc->poff_work, apple_crtc_poff_work);
+ 	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
+ 					&apple_crtc_funcs, NULL);
+ 	if (ret)
+diff --git a/drivers/gpu/drm/apple/dcp.h b/drivers/gpu/drm/apple/dcp.h
+index 086ac70b0..3b3efbe27 100644
+--- a/drivers/gpu/drm/apple/dcp.h
++++ b/drivers/gpu/drm/apple/dcp.h
+@@ -12,6 +12,8 @@
+ #include "dcp-internal.h"
+ #include "parser.h"
+ 
++#include <linux/workqueue.h>
++
+ struct apple_crtc {
+ 	struct drm_crtc base;
+ 	struct drm_pending_vblank_event *event;
+@@ -19,6 +21,9 @@ struct apple_crtc {
+ 
+ 	/* Reference to the DCP device owning this CRTC */
+ 	struct platform_device *dcp;
++
++	/* Deferred power-off, cancelled when the CRTC is enabled again soon */
++	struct delayed_work poff_work;
+ };
+ 
+ #define to_apple_crtc(x) container_of(x, struct apple_crtc, base)
+diff --git a/drivers/gpu/drm/asahi/file.rs b/drivers/gpu/drm/asahi/file.rs
+index 03f0dfd22..151009ef7 100644
+--- a/drivers/gpu/drm/asahi/file.rs
++++ b/drivers/gpu/drm/asahi/file.rs
+@@ -950,10 +950,15 @@ pub(crate) fn queue_create(
+             return Err(EINVAL);
+         }
+ 
+-        // TODO: Allow with CAP_SYS_NICE
+-        if data.priority >= uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH {
+-            cls_pr_debug!(Errors, "queue_create: Invalid priority\n");
+-            return Err(EINVAL);
++        // High and real-time queues can starve other clients, so only processes
++        // allowed to raise scheduling priority (CAP_SYS_NICE) may create them,
++        // as with other GPU drivers. Android's compositor runs with it.
++        // SAFETY: capable() only reads the current task's credentials.
++        if data.priority >= uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH
++            && !unsafe { kernel::bindings::capable(kernel::bindings::CAP_SYS_NICE as i32) }
++        {
++            cls_pr_debug!(Errors, "queue_create: High priority needs CAP_SYS_NICE\n");
++            return Err(EPERM);
+         }
+ 
+         let queues_xa = file.inner().queues();
+diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/virtgpu_display.c
+index 85ea252c6..9303816d5 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_display.c
++++ b/drivers/gpu/drm/virtio/virtgpu_display.c
+@@ -325,10 +325,6 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
+ 	struct virtio_gpu_framebuffer *virtio_gpu_fb;
+ 	int ret;
+ 
+-	if (mode_cmd->pixel_format != DRM_FORMAT_HOST_XRGB8888 &&
+-	    mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888)
+-		return ERR_PTR(-ENOENT);
+-
+ 	/* lookup object associated with res handle */
+ 	obj = drm_gem_object_lookup(file_priv, mode_cmd->handles[0]);
+ 	if (!obj)
+@@ -367,7 +363,6 @@ int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	vgdev->ddev->mode_config.quirk_addfb_prefer_host_byte_order = true;
+ 	vgdev->ddev->mode_config.funcs = &virtio_gpu_mode_funcs;
+ 
+ 	/* modes will be validated against the framebuffer size */
+diff --git a/drivers/gpu/drm/virtio/virtgpu_plane.c b/drivers/gpu/drm/virtio/virtgpu_plane.c
+index 1d1b27ece..eb967ddbd 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -35,7 +35,14 @@
+ #include "virtgpu_drv.h"
+ 
+ static const uint32_t virtio_gpu_formats[] = {
+-	DRM_FORMAT_HOST_XRGB8888,
++	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_BGRX8888,
++	DRM_FORMAT_BGRA8888,
++	DRM_FORMAT_RGBX8888,
++	DRM_FORMAT_RGBA8888,
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ABGR8888,
+ };
+ 
+ static const uint32_t virtio_gpu_cursor_formats[] = {
+@@ -59,6 +66,19 @@ uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc)
+ 	case DRM_FORMAT_BGRA8888:
+ 		format = VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM;
+ 		break;
++	/* ANDROID: Android frame buffers use RGBA/ABGR orderings too (little endian only). */
++	case DRM_FORMAT_RGBX8888:
++		format = VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM;
++		break;
++	case DRM_FORMAT_RGBA8888:
++		format = VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM;
++		break;
++	case DRM_FORMAT_XBGR8888:
++		format = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;
++		break;
++	case DRM_FORMAT_ABGR8888:
++		format = VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM;
++		break;
+ 	default:
+ 		/*
+ 		 * This should not happen, we handle everything listed
+diff --git a/drivers/hid/dockchannel-hid/dockchannel-hid.c b/drivers/hid/dockchannel-hid/dockchannel-hid.c
+index 5f28b1317..a24c1e898 100644
+--- a/drivers/hid/dockchannel-hid/dockchannel-hid.c
++++ b/drivers/hid/dockchannel-hid/dockchannel-hid.c
+@@ -195,6 +195,19 @@ struct dockchannel_hid {
+ 	struct workqueue_struct *new_iface_wq;
+ };
+ 
++/* Apple keyboard layout ID -> HID country code (HID 1.11, section 6.2.1) */
++static const struct { u32 layout_id; u8 country; } dchid_layout_countries[] = {
++	{ 34, 31 },	/* Turkish Q */
++};
++
++static u8 dchid_layout_country(u32 layout_id)
++{
++	for (int i = 0; i < ARRAY_SIZE(dchid_layout_countries); i++)
++		if (dchid_layout_countries[i].layout_id == layout_id)
++			return dchid_layout_countries[i].country;
++	return 0;
++}
++
+ static ssize_t apple_layout_id_show(struct device *dev,
+ 				       struct device_attribute *attr,
+ 				       char *buf)
+@@ -682,6 +695,17 @@ static void dchid_create_interface_work(struct work_struct *ws)
+ 
+ 		of_property_read_u32(iface->of_node, "apple,keyboard-layout-id",
+ 			&iface->keyboard_layout_id);
++
++		/*
++		 * The firmware only reports a generic ISO/ANSI country code; the real
++		 * layout is in Apple's layout ID. Translate the known IDs to the HID
++		 * country code so userspace (e.g. Android) can pick the layout itself.
++		 */
++		if (hid->country == 0 || hid->country == 13) {
++			u8 c = dchid_layout_country(iface->keyboard_layout_id);
++			if (c)
++				hid->country = c;
++		}
+ 	}
+ 
+ 	hid->dev.parent = iface->dchid->dev;
+diff --git a/drivers/iio/common/aop_sensors/Kconfig b/drivers/iio/common/aop_sensors/Kconfig
+index b2c439778..480346d8b 100644
+--- a/drivers/iio/common/aop_sensors/Kconfig
++++ b/drivers/iio/common/aop_sensors/Kconfig
+@@ -10,6 +10,18 @@ config IIO_AOP_SENSOR_LAS
+ 	  Module to handle the lid angle sensor attached to the AOP
+ 	  coprocessor on Apple laptops.
+ 
++config IIO_AOP_SENSOR_IMU
++	tristate "AOP accelerometer and gyroscope"
++	depends on ARCH_APPLE || COMPILE_TEST
++	depends on RUST
++	depends on SYSFS
++	select APPLE_AOP
++	select IIO_BUFFER
++	select IIO_KFIFO_BUF
++	help
++	  Module to handle the motion sensor attached to the AOP
++	  coprocessor on Apple laptops.
++
+ config IIO_AOP_SENSOR_ALS
+ 	tristate "AOP Ambient light sensor"
+ 	depends on ARCH_APPLE || COMPILE_TEST
+diff --git a/drivers/iio/common/aop_sensors/Makefile b/drivers/iio/common/aop_sensors/Makefile
+index 8da5a19ef..4b2973b83 100644
+--- a/drivers/iio/common/aop_sensors/Makefile
++++ b/drivers/iio/common/aop_sensors/Makefile
+@@ -2,3 +2,4 @@
+ 
+ obj-$(CONFIG_IIO_AOP_SENSOR_LAS) += aop_las.o
+ obj-$(CONFIG_IIO_AOP_SENSOR_ALS) += aop_als.o
++obj-$(CONFIG_IIO_AOP_SENSOR_IMU) += aop_imu.o
+diff --git a/drivers/iio/common/aop_sensors/aop_als.rs b/drivers/iio/common/aop_sensors/aop_als.rs
+index 1f0424f35..97e9630e0 100644
+--- a/drivers/iio/common/aop_sensors/aop_als.rs
++++ b/drivers/iio/common/aop_sensors/aop_als.rs
+@@ -37,9 +37,8 @@ fn get_lux_offset(aop: &dyn AOP, dev: &platform::Device, svc: &EPICService) -> R
+     }
+ }
+ 
+-fn enable_als(aop: &dyn AOP, dev: &platform::Device, svc: &EPICService) -> Result<()> {
+-    let fw = Firmware::request(c_str!("apple/aop-als-cal.bin"), dev.as_ref())?;
+-    set_als_property(aop, svc, 0xb, fw.data())?;
++fn enable_als(aop: &dyn AOP, svc: &EPICService, cal: &[u8]) -> Result<()> {
++    set_als_property(aop, svc, 0xb, cal)?;
+     set_als_property(aop, svc, 0, &200000u32.to_le_bytes())?;
+ 
+     Ok(())
+@@ -125,9 +124,16 @@ fn probe<'bound>(
+         let service = unsafe { *((*dev.as_raw()).platform_data as *const EPICService) };
+         let ty = bindings::BINDINGS_IIO_LIGHT;
+         let offset = get_lux_offset(adata.as_ref(), pdev, &service)?;
++        // Load the calibration before registering the listener: a probe that fails on a
++        // missing file must leave nothing behind, or the stale listener keeps receiving the
++        // samples after a later probe succeeds (built-in driver, firmware on a later mount).
++        let fw = Firmware::request(c_str!("apple/aop-als-cal.bin"), dev)?;
+         let data = AopSensorData::new(dev.into(), ty, MsgProc(offset))?;
+         adata.add_fakehid_listener(service, data.clone())?;
+-        enable_als(adata.as_ref(), pdev, &service)?;
++        if let Err(e) = enable_als(adata.as_ref(), &service, fw.data()) {
++            adata.remove_fakehid_listener(&service);
++            return Err(e);
++        }
+         let info_mask = 1 << bindings::BINDINGS_IIO_CHAN_INFO_PROCESSED;
+         Ok(IIOAopAlsDriver(IIORegistration::<MsgProc>::new(
+             data,
+diff --git a/drivers/iio/common/aop_sensors/aop_imu.rs b/drivers/iio/common/aop_sensors/aop_imu.rs
+new file mode 100644
+index 000000000..ae643dedc
+--- /dev/null
++++ b/drivers/iio/common/aop_sensors/aop_imu.rs
+@@ -0,0 +1,574 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++
++//! Apple AOP accelerometer and gyroscope driver
++//!
++//! The AOP exposes the motion sensor of Apple laptops as two services, "accel" and "gyro".
++//! Both send the same 22 byte report: three little endian Q16 values (g, or degrees per
++//! second) at offset 6. The sensor only runs while the IIO buffer is enabled and the system
++//! is awake: the AOP's mailbox interrupt stays on during s2idle, so samples must not.
++//!
++//! Report layout: olvvier/apple-silicon-accelerometer (MIT).
++
++use core::ffi::c_void;
++use core::ptr;
++use core::sync::atomic::{AtomicU32, Ordering};
++
++use kernel::{
++    bindings, c_str,
++    device::Core,
++    error::to_result,
++    module_platform_driver, new_mutex, of, platform,
++    prelude::*,
++    soc::apple::aop::{EPICService, FakehidListener, AOP},
++    sync::{Arc, Mutex},
++    types::{ForeignOwnable, Opaque},
++};
++
++const EPIC_SUBTYPE_SET_PROPERTY: u16 = 0x4;
++const PROPERTY_REPORT_INTERVAL: u32 = 0x0;
++const PROPERTY_BATCH_INTERVAL: u32 = 0x16;
++const PROPERTY_CALIBRATION_STATE: u32 = 0x3d;
++const PROPERTY_RANGE_INTRINSIC: u32 = 0x4b;
++const PROPERTY_NOMINAL_EXTRINSIC: u32 = 0x4c;
++const PROPERTY_RANGE_EXTRINSIC: u32 = 0x4d;
++const PROPERTY_RAW_INTERVAL: u32 = 0x5c;
++const CALIBRATION_DONE: u32 = 1;
++const REPORT_LEN: usize = 22;
++const REPORT_DATA: usize = 6;
++const DEFAULT_RATE_HZ: u32 = 100;
++const BUFFER_LEN: u32 = 64;
++const USEC_PER_SEC: u32 = 1_000_000;
++/// The rates the firmware offers ("sensor_rates" in the macOS IORegistry).
++const RATES_HZ: [u32; 5] = [50, 100, 200, 400, 800];
++
++/// What the firmware needs to turn chip readings into units and laptop axes.
++struct Calibration {
++    /// Full range of the chip, in g or degrees per second.
++    range: u32,
++    /// Value of one chip step, Q16 (mg, or mdeg/s).
++    step: u32,
++    /// Turns chip axes to laptop axes.
++    orientation: [i32; 9],
++}
++
++const ACCEL_CALIBRATION: Calibration = Calibration {
++    range: 16,
++    step: 32000,
++    orientation: [0, -1, 0, -1, 0, 0, 0, 0, 1],
++};
++const GYRO_CALIBRATION: Calibration = Calibration {
++    range: 2000,
++    step: 4000,
++    orientation: [0, 1, 0, 1, 0, 0, 0, 0, -1],
++};
++const IDENTITY: [i32; 9] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
++const Q16_ONE: i32 = 1 << 16;
++
++/// One sample as pushed to the IIO buffer.
++#[repr(C, align(8))]
++struct Scan {
++    axis: [i32; 3],
++    _pad: u32,
++    timestamp: i64,
++}
++
++/// Whether the sensor runs: it does when enabled and not suspended.
++struct Control {
++    enabled: bool,
++    suspended: bool,
++}
++
++#[pin_data]
++struct ImuData {
++    indio_dev: *mut bindings::iio_dev,
++    ty: u32,
++    aop: Arc<dyn AOP>,
++    service: EPICService,
++    rate_hz: AtomicU32,
++    /// Diagnostics: reports received, length of the last one, last return code.
++    reports: AtomicU32,
++    last_len: AtomicU32,
++    last_code: AtomicU32,
++    #[pin]
++    control: Mutex<Control>,
++    /// Whether samples may be pushed. Held while pushing, so that the buffer stays in place.
++    #[pin]
++    streaming: Mutex<bool>,
++}
++
++// SAFETY: `indio_dev` is only passed to IIO functions that do their own locking, and it
++// outlives the registration that owns this data.
++unsafe impl Send for ImuData {}
++// SAFETY: See above.
++unsafe impl Sync for ImuData {}
++
++impl ImuData {
++    /// Returns the firmware's return code.
++    fn set_property(&self, key: u32, words: &[u32]) -> Result<u32> {
++        let mut msg = KVec::with_capacity(8 + words.len() * 4, GFP_KERNEL)?;
++        msg.extend_from_slice(&0u32.to_le_bytes(), GFP_KERNEL)?;
++        msg.extend_from_slice(&key.to_le_bytes(), GFP_KERNEL)?;
++        for word in words {
++            msg.extend_from_slice(&word.to_le_bytes(), GFP_KERNEL)?;
++        }
++        let code = self
++            .aop
++            .epic_call(&self.service, EPIC_SUBTYPE_SET_PROPERTY, &msg)?;
++        self.last_code.store(code, Ordering::Relaxed);
++        Ok(code)
++    }
++
++    /// Sends a 3x3 matrix. `range` is only part of the intrinsic one.
++    fn set_matrix(&self, key: u32, range: Option<u32>, matrix: &[u32; 9]) -> Result<()> {
++        let mut words = KVec::with_capacity(15, GFP_KERNEL)?;
++        let len = if range.is_some() { 0x2c } else { 0x28 };
++        words.extend_from_slice(&[0x0101_0002, 0, len, 1], GFP_KERNEL)?;
++        if let Some(range) = range {
++            words.push(range, GFP_KERNEL)?;
++        }
++        words.extend_from_slice(matrix, GFP_KERNEL)?;
++        words.push(0, GFP_KERNEL)?;
++        let code = self.set_property(key, &words)?;
++        if code != 0 {
++            pr_info!("aop_imu: property {:#x} returned {:#x}\n", key, code);
++        }
++        Ok(())
++    }
++
++    /// The firmware sends no samples before this.
++    fn calibrate(&self) -> Result<()> {
++        let cal = if self.ty == bindings::BINDINGS_IIO_ACCEL {
++            &ACCEL_CALIBRATION
++        } else {
++            &GYRO_CALIBRATION
++        };
++        let q16 = |m: &[i32; 9]| m.map(|v| (v * Q16_ONE) as u32);
++        let step = IDENTITY.map(|v| v as u32 * cal.step);
++        self.set_matrix(PROPERTY_RANGE_INTRINSIC, Some(cal.range), &step)?;
++        self.set_matrix(PROPERTY_NOMINAL_EXTRINSIC, None, &q16(&cal.orientation))?;
++        self.set_matrix(PROPERTY_RANGE_EXTRINSIC, None, &q16(&IDENTITY))?;
++        self.set_property(PROPERTY_CALIBRATION_STATE, &[CALIBRATION_DONE])?;
++        Ok(())
++    }
++
++    /// Starts the sensor, or stops it with 0.
++    fn set_interval(&self, usec: u32) -> Result<()> {
++        self.set_property(PROPERTY_BATCH_INTERVAL, &[usec])?;
++        self.set_property(PROPERTY_RAW_INTERVAL, &[0])?;
++        match self.set_property(PROPERTY_REPORT_INTERVAL, &[usec])? {
++            0 => Ok(()),
++            code => {
++                pr_err!("aop_imu: setting interval {} failed: {:#x}\n", usec, code);
++                Err(EIO)
++            }
++        }
++    }
++}
++
++impl ImuData {
++    fn start(&self) -> Result<()> {
++        *self.streaming.lock() = true;
++        let ret = self.set_interval(USEC_PER_SEC / self.rate_hz.load(Ordering::Relaxed));
++        if ret.is_err() {
++            *self.streaming.lock() = false;
++        }
++        ret
++    }
++
++    fn stop(&self) -> Result<()> {
++        // The reply comes after the last sample.
++        let ret = self.set_interval(0);
++        *self.streaming.lock() = false;
++        ret
++    }
++}
++
++impl FakehidListener for ImuData {
++    fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
++        self.reports.fetch_add(1, Ordering::Relaxed);
++        self.last_len.store(data.len() as u32, Ordering::Relaxed);
++        if data.len() < REPORT_LEN {
++            return Ok(());
++        }
++        let streaming = self.streaming.lock();
++        if !*streaming {
++            return Ok(());
++        }
++        let mut scan = Scan {
++            axis: [0; 3],
++            _pad: 0,
++            // SAFETY: `indio_dev` is valid as long as we are registered as a listener.
++            timestamp: unsafe { bindings::iio_get_time_ns(self.indio_dev) },
++        };
++        for (i, v) in scan.axis.iter_mut().enumerate() {
++            let at = REPORT_DATA + i * 4;
++            *v = i32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
++        }
++        // SAFETY: The buffer is enabled (`streaming`), and `scan` has the layout that the
++        // channel specification describes. A full buffer drops the sample.
++        unsafe { bindings::iio_push_to_buffers(self.indio_dev, ptr::from_ref(&scan).cast()) };
++        Ok(())
++    }
++}
++
++/// # Safety
++///
++/// `dev` must be an IIO device registered by this driver.
++unsafe fn imu_data<'a>(dev: *mut bindings::iio_dev) -> &'a ImuData {
++    // SAFETY: `priv_` holds an `Arc<ImuData>`, which is the pointer that `into_foreign` gave.
++    unsafe { &*(*dev).priv_.cast::<Holder>() }.0.as_ref()
++}
++
++/// Gives the `Arc` a stable address that fits into `priv_`.
++struct Holder(Arc<ImuData>);
++
++unsafe extern "C" fn imu_postenable(dev: *mut bindings::iio_dev) -> i32 {
++    // SAFETY: IIO calls this for our device only.
++    let data = unsafe { imu_data(dev) };
++    let mut control = data.control.lock();
++    if !control.suspended {
++        if let Err(e) = data.start() {
++            return e.to_errno();
++        }
++    }
++    control.enabled = true;
++    0
++}
++
++unsafe extern "C" fn imu_predisable(dev: *mut bindings::iio_dev) -> i32 {
++    // SAFETY: IIO calls this for our device only.
++    let data = unsafe { imu_data(dev) };
++    let mut control = data.control.lock();
++    control.enabled = false;
++    if control.suspended {
++        return 0;
++    }
++    data.stop().err().map_or(0, |e| e.to_errno())
++}
++
++/// Stops the sensor before the system sleeps and starts it again afterwards.
++#[repr(C)]
++struct PmHook {
++    nb: Opaque<bindings::notifier_block>,
++    data: Arc<ImuData>,
++}
++
++unsafe extern "C" fn imu_pm_event(
++    nb: *mut bindings::notifier_block,
++    action: usize,
++    _: *mut c_void,
++) -> i32 {
++    // SAFETY: `nb` is the first field of a `PmHook`, which lives until it is unregistered.
++    let data = unsafe { &(*nb.cast::<PmHook>()).data };
++    let suspend = match action as u32 {
++        bindings::PM_SUSPEND_PREPARE => true,
++        bindings::PM_POST_SUSPEND => false,
++        _ => return bindings::NOTIFY_DONE as i32,
++    };
++    let mut control = data.control.lock();
++    if control.suspended != suspend {
++        control.suspended = suspend;
++        if control.enabled {
++            let ret = if suspend { data.stop() } else { data.start() };
++            if let Err(e) = ret {
++                pr_err!("aop_imu: suspend {}: {:?}\n", suspend, e);
++            }
++        }
++    }
++    bindings::NOTIFY_OK as i32
++}
++
++unsafe extern "C" fn imu_read_raw(
++    dev: *mut bindings::iio_dev,
++    chan: *const bindings::iio_chan_spec,
++    val: *mut i32,
++    val2: *mut i32,
++    mask: isize,
++) -> i32 {
++    // SAFETY: IIO calls this for our device only.
++    let data = unsafe { imu_data(dev) };
++    if mask == bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize {
++        // SAFETY: IIO passes valid pointers.
++        unsafe { *val = data.rate_hz.load(Ordering::Relaxed) as i32 };
++        return bindings::IIO_VAL_INT as i32;
++    }
++    if mask == bindings::BINDINGS_IIO_CHAN_INFO_RAW as isize {
++        // SAFETY: IIO passes valid pointers.
++        unsafe {
++            *val = match (*chan).scan_index {
++                0 => &data.reports,
++                1 => &data.last_len,
++                _ => &data.last_code,
++            }
++            .load(Ordering::Relaxed) as i32
++        };
++        return bindings::IIO_VAL_INT as i32;
++    }
++    if mask == bindings::BINDINGS_IIO_CHAN_INFO_SCALE as isize {
++        let nano = if data.ty == bindings::BINDINGS_IIO_ACCEL {
++            149_638 // 9.80665 / 65536 m/s^2
++        } else {
++            266 // pi / 180 / 65536 rad/s
++        };
++        // SAFETY: IIO passes valid pointers.
++        unsafe {
++            *val = 0;
++            *val2 = nano;
++        }
++        return bindings::IIO_VAL_INT_PLUS_NANO as i32;
++    }
++    EINVAL.to_errno()
++}
++
++unsafe extern "C" fn imu_write_raw(
++    dev: *mut bindings::iio_dev,
++    _chan: *const bindings::iio_chan_spec,
++    val: i32,
++    _val2: i32,
++    mask: isize,
++) -> i32 {
++    // SAFETY: IIO calls this for our device only.
++    let data = unsafe { imu_data(dev) };
++    if mask != bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize
++        || !RATES_HZ.contains(&(val as u32))
++    {
++        return EINVAL.to_errno();
++    }
++    // The rate takes effect when the buffer is enabled.
++    if data.control.lock().enabled {
++        return EBUSY.to_errno();
++    }
++    data.rate_hz.store(val as u32, Ordering::Relaxed);
++    0
++}
++
++struct IioSpec {
++    channels: [bindings::iio_chan_spec; 4],
++    info: bindings::iio_info,
++    setup_ops: bindings::iio_buffer_setup_ops,
++}
++
++fn channel(ty: u32, index: i32, modifier: u32) -> bindings::iio_chan_spec {
++    let timestamp = modifier == 0;
++    let bits = if timestamp { 64 } else { 32 };
++    let mut chan = bindings::iio_chan_spec {
++        type_: ty,
++        channel: if timestamp { -1 } else { 0 },
++        channel2: modifier as i32,
++        scan_index: index,
++        __bindgen_anon_1: bindings::iio_chan_spec__bindgen_ty_1 {
++            scan_type: bindings::iio_scan_type {
++                __bindgen_anon_1: bindings::iio_scan_type__bindgen_ty_1 {
++                    format: b's' as _,
++                },
++                realbits: bits,
++                storagebits: bits,
++                ..Default::default()
++            },
++        },
++        ..Default::default()
++    };
++    if !timestamp {
++        chan.info_mask_separate = 1 << bindings::BINDINGS_IIO_CHAN_INFO_RAW;
++        chan.info_mask_shared_by_type = 1 << bindings::BINDINGS_IIO_CHAN_INFO_SCALE;
++        chan.info_mask_shared_by_all = 1 << bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ;
++        chan.set_modified(1);
++    }
++    chan
++}
++
++/// The registered IIO device. The driver is built in or stays loaded: like the other AOP
++/// sensors it goes away with the AOP only.
++struct ImuDriver {
++    indio_dev: *mut bindings::iio_dev,
++    registered: bool,
++    pm_hook: *mut PmHook,
++    _spec: Pin<KBox<IioSpec>>,
++}
++
++// SAFETY: The IIO core does its own locking.
++unsafe impl Send for ImuDriver {}
++// SAFETY: See above.
++unsafe impl Sync for ImuDriver {}
++
++impl ImuDriver {
++    fn new(
++        dev: &kernel::device::Device,
++        ty: u32,
++        aop: Arc<dyn AOP>,
++        service: EPICService,
++    ) -> Result<Self> {
++        let spec = KBox::pin(
++            IioSpec {
++                channels: [
++                    channel(ty, 0, bindings::BINDINGS_IIO_MOD_X),
++                    channel(ty, 1, bindings::BINDINGS_IIO_MOD_Y),
++                    channel(ty, 2, bindings::BINDINGS_IIO_MOD_Z),
++                    channel(bindings::BINDINGS_IIO_TIMESTAMP, 3, 0),
++                ],
++                info: bindings::iio_info {
++                    read_raw: Some(imu_read_raw),
++                    write_raw: Some(imu_write_raw),
++                    ..Default::default()
++                },
++                setup_ops: bindings::iio_buffer_setup_ops {
++                    postenable: Some(imu_postenable),
++                    predisable: Some(imu_predisable),
++                    ..Default::default()
++                },
++            },
++            GFP_KERNEL,
++        )?;
++        // SAFETY: `dev` is a valid device.
++        let indio_dev = unsafe { bindings::iio_device_alloc(dev.as_raw(), 0) };
++        if indio_dev.is_null() {
++            return Err(ENOMEM);
++        }
++        // From here on, dropping `this` frees the device.
++        let mut this = ImuDriver {
++            indio_dev,
++            registered: false,
++            pm_hook: ptr::null_mut(),
++            _spec: spec,
++        };
++        // SAFETY: `indio_dev` was just allocated and is not registered yet.
++        unsafe { (*indio_dev).priv_ = ptr::null_mut() };
++        let data_aop = aop.clone();
++        let data = Arc::pin_init(
++            pin_init!(ImuData {
++                indio_dev,
++                ty,
++                aop: data_aop,
++                service,
++                rate_hz: AtomicU32::new(DEFAULT_RATE_HZ),
++                reports: AtomicU32::new(0),
++                last_len: AtomicU32::new(0),
++                last_code: AtomicU32::new(0),
++                control <- new_mutex!(Control { enabled: false, suspended: false }),
++                streaming <- new_mutex!(false),
++            }),
++            GFP_KERNEL,
++        )?;
++        let holder = KBox::new(Holder(data.clone()), GFP_KERNEL)?;
++        let name = if ty == bindings::BINDINGS_IIO_ACCEL {
++            c"aop-sensors-accel"
++        } else {
++            c"aop-sensors-gyro"
++        };
++        // SAFETY: `indio_dev` is not registered yet, and what it points to lives in `this`.
++        // The kfifo is released by devres, after the driver data.
++        unsafe {
++            (*indio_dev).priv_ = KBox::into_raw(holder).cast();
++            (*indio_dev).name = name.as_ptr().cast();
++            (*indio_dev).modes = bindings::INDIO_DIRECT_MODE as _;
++            (*indio_dev).channels = this._spec.channels.as_ptr();
++            (*indio_dev).num_channels = this._spec.channels.len() as i32;
++            (*indio_dev).info = &this._spec.info;
++            // Samples carry the time base that Android's sensor events use.
++            to_result(bindings::iio_device_set_clock(
++                indio_dev,
++                bindings::CLOCK_BOOTTIME as _,
++            ))?;
++            to_result(bindings::devm_iio_kfifo_buffer_setup_ext(
++                dev.as_raw(),
++                indio_dev,
++                &this._spec.setup_ops,
++                ptr::null_mut(),
++            ))?;
++            (*(*indio_dev).buffer).length = BUFFER_LEN;
++        }
++        data.calibrate()?;
++        let hook = KBox::new(
++            PmHook {
++                nb: Opaque::new(bindings::notifier_block {
++                    notifier_call: Some(imu_pm_event),
++                    ..Default::default()
++                }),
++                data: data.clone(),
++            },
++            GFP_KERNEL,
++        )?;
++        this.pm_hook = KBox::into_raw(hook);
++        // SAFETY: The hook stays at this address until `drop` unregisters it.
++        unsafe { bindings::register_pm_notifier((*this.pm_hook).nb.get()) };
++        aop.add_fakehid_listener(service, data)?;
++        // SAFETY: The device is fully set up.
++        let ret = to_result(unsafe {
++            bindings::__iio_device_register(indio_dev, THIS_MODULE.as_ptr())
++        });
++        if let Err(e) = ret {
++            aop.remove_fakehid_listener(&service);
++            return Err(e);
++        }
++        this.registered = true;
++        Ok(this)
++    }
++}
++
++impl Drop for ImuDriver {
++    fn drop(&mut self) {
++        // SAFETY: We own the device; `priv_` is null or came from `KBox::into_raw`.
++        unsafe {
++            if !self.pm_hook.is_null() {
++                bindings::unregister_pm_notifier((*self.pm_hook).nb.get());
++                drop(KBox::from_raw(self.pm_hook));
++            }
++            let holder = (*self.indio_dev).priv_.cast::<Holder>();
++            if self.registered {
++                bindings::iio_device_unregister(self.indio_dev);
++                let data = &(*holder).0;
++                data.aop.remove_fakehid_listener(&data.service);
++            }
++            if !holder.is_null() {
++                drop(KBox::from_raw(holder));
++            }
++            bindings::iio_device_free(self.indio_dev);
++        }
++    }
++}
++
++kernel::of_device_table!(
++    OF_TABLE,
++    MODULE_OF_TABLE,
++    <ImuDriver as platform::Driver>::IdInfo,
++    [
++        (
++            of::DeviceId::new(c_str!("apple,aop-accel")),
++            bindings::BINDINGS_IIO_ACCEL
++        ),
++        (
++            of::DeviceId::new(c_str!("apple,aop-gyro")),
++            bindings::BINDINGS_IIO_ANGL_VEL
++        ),
++    ]
++);
++
++impl platform::Driver for ImuDriver {
++    type IdInfo = u32;
++    type Data<'bound> = ImuDriver;
++
++    const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
++
++    fn probe<'bound>(
++        pdev: &'bound platform::Device<Core<'_>>,
++        info: Option<&'bound Self::IdInfo>,
++    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
++        let ty = *info.ok_or(ENODEV)?;
++        let dev = pdev.as_ref();
++        let parent = dev.parent().ok_or(ENODEV)?;
++        // SAFETY: our parent is AOP, and AopDriver is repr(transparent) for Arc<dyn Aop>
++        let adata_ptr = unsafe { Pin::<KBox<Arc<dyn AOP>>>::borrow(parent.get_drvdata()) };
++        let adata = (&*adata_ptr).clone();
++        // SAFETY: AOP sets the platform data correctly
++        let service = unsafe { *((*dev.as_raw()).platform_data as *const EPICService) };
++        ImuDriver::new(dev, ty, adata, service)
++    }
++}
++
++module_platform_driver! {
++    type: ImuDriver,
++    name: "iio_aop_imu",
++    description: "AOP accelerometer and gyroscope driver",
++    license: "Dual MIT/GPL",
++    alias: ["platform:iio_aop_imu"],
++}
+diff --git a/drivers/md/Kconfig b/drivers/md/Kconfig
+index df27c7d06..1b1d8bfbe 100644
+--- a/drivers/md/Kconfig
++++ b/drivers/md/Kconfig
+@@ -555,6 +555,16 @@ config DM_FLAKEY
+ 	help
+ 	 A target that intermittently fails I/O for debugging purposes.
+ 
++config DM_DEFAULT_KEY
++	tristate "Default-key target support"
++	depends on BLK_DEV_DM
++	depends on BLK_INLINE_ENCRYPTION
++	help
++	  Device-mapper target that assigns a default encryption key to bios
++	  that do not already have one (Android metadata encryption).
++
++	  If unsure, say N.
++
+ config DM_VERITY
+ 	tristate "Verity target support"
+ 	depends on BLK_DEV_DM
+diff --git a/drivers/md/Makefile b/drivers/md/Makefile
+index 517d1f7d8..920b3b821 100644
+--- a/drivers/md/Makefile
++++ b/drivers/md/Makefile
+@@ -72,6 +72,7 @@ obj-$(CONFIG_DM_LOG_USERSPACE)	+= dm-log-userspace.o
+ obj-$(CONFIG_DM_ZERO)		+= dm-zero.o
+ obj-$(CONFIG_DM_RAID)		+= dm-raid.o
+ obj-$(CONFIG_DM_THIN_PROVISIONING) += dm-thin-pool.o
++obj-$(CONFIG_DM_DEFAULT_KEY)	+= dm-default-key.o
+ obj-$(CONFIG_DM_VERITY)		+= dm-verity.o
+ obj-$(CONFIG_DM_VDO)            += dm-vdo/
+ obj-$(CONFIG_DM_PCACHE)		+= dm-pcache/
+diff --git a/drivers/md/dm-default-key.c b/drivers/md/dm-default-key.c
+new file mode 100644
+index 000000000..61e05dc9e
+--- /dev/null
++++ b/drivers/md/dm-default-key.c
+@@ -0,0 +1,471 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (C) 2017 Google, Inc.
++ */
++
++#include <linux/blk-crypto.h>
++#include <linux/device-mapper.h>
++#include <linux/hex.h>
++#include <linux/module.h>
++
++#define DM_MSG_PREFIX		"default-key"
++
++static const struct dm_default_key_cipher {
++	const char *name;
++	enum blk_crypto_mode_num mode_num;
++	int key_size;
++} dm_default_key_ciphers[] = {
++	{
++		.name = "aes-xts-plain64",
++		.mode_num = BLK_ENCRYPTION_MODE_AES_256_XTS,
++		.key_size = 64,
++	}, {
++		.name = "xchacha12,aes-adiantum-plain64",
++		.mode_num = BLK_ENCRYPTION_MODE_ADIANTUM,
++		.key_size = 32,
++	},
++};
++
++/**
++ * struct dm_default_c - private data of a default-key target
++ * @dev: the underlying device
++ * @start: starting sector of the range of @dev which this target actually maps.
++ *	   For this purpose a "sector" is 512 bytes.
++ * @cipher_string: the name of the encryption algorithm being used
++ * @iv_offset: starting offset for IVs.  IVs are generated as if the target were
++ *	       preceded by @iv_offset 512-byte sectors.
++ * @sector_size: crypto sector size in bytes (usually 4096)
++ * @sector_bits: log2(sector_size)
++ * @key: the encryption key to use
++ * @max_dun: the maximum DUN that may be used (computed from other params)
++ */
++struct default_key_c {
++	struct dm_dev *dev;
++	sector_t start;
++	const char *cipher_string;
++	u64 iv_offset;
++	unsigned int sector_size;
++	unsigned int sector_bits;
++	struct blk_crypto_key key;
++	enum blk_crypto_key_type key_type;
++	u64 max_dun;
++};
++
++static const struct dm_default_key_cipher *
++lookup_cipher(const char *cipher_string)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dm_default_key_ciphers); i++) {
++		if (strcmp(cipher_string, dm_default_key_ciphers[i].name) == 0)
++			return &dm_default_key_ciphers[i];
++	}
++	return NULL;
++}
++
++static void default_key_dtr(struct dm_target *ti)
++{
++	struct default_key_c *dkc = ti->private;
++	struct blk_crypto_key *blk_key = &dkc->key;
++
++	if (dkc->dev) {
++		if (blk_key->size > 0)
++			blk_crypto_evict_key(dkc->dev->bdev, blk_key);
++		dm_put_device(ti, dkc->dev);
++	}
++	kfree_sensitive(dkc->cipher_string);
++	kfree_sensitive(dkc);
++}
++
++static int default_key_ctr_optional(struct dm_target *ti,
++				    unsigned int argc, char **argv)
++{
++	struct default_key_c *dkc = ti->private;
++	struct dm_arg_set as;
++	static const struct dm_arg _args[] = {
++		{0, 4, "Invalid number of feature args"},
++	};
++	unsigned int opt_params;
++	const char *opt_string;
++	bool iv_large_sectors = false;
++	char dummy;
++	int err;
++
++	as.argc = argc;
++	as.argv = argv;
++
++	err = dm_read_arg_group(_args, &as, &opt_params, &ti->error);
++	if (err)
++		return err;
++
++	while (opt_params--) {
++		opt_string = dm_shift_arg(&as);
++		if (!opt_string) {
++			ti->error = "Not enough feature arguments";
++			return -EINVAL;
++		}
++		if (!strcmp(opt_string, "allow_discards")) {
++			ti->num_discard_bios = 1;
++		} else if (sscanf(opt_string, "sector_size:%u%c",
++				  &dkc->sector_size, &dummy) == 1) {
++			if (dkc->sector_size < SECTOR_SIZE ||
++			    dkc->sector_size > 4096 ||
++			    !is_power_of_2(dkc->sector_size)) {
++				ti->error = "Invalid sector_size";
++				return -EINVAL;
++			}
++		} else if (!strcmp(opt_string, "iv_large_sectors")) {
++			iv_large_sectors = true;
++		} else if (!strcmp(opt_string, "wrappedkey_v0")) {
++			dkc->key_type = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
++		} else {
++			ti->error = "Invalid feature arguments";
++			return -EINVAL;
++		}
++	}
++
++	/* dm-default-key doesn't implement iv_large_sectors=false. */
++	if (dkc->sector_size != SECTOR_SIZE && !iv_large_sectors) {
++		ti->error = "iv_large_sectors must be specified";
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++/*
++ * Construct a default-key mapping:
++ * <cipher> <key> <iv_offset> <dev_path> <start>
++ *
++ * This syntax matches dm-crypt's, but lots of unneeded functionality has been
++ * removed.  Also, dm-default-key requires that the "iv_large_sectors" option be
++ * given whenever a non-default sector size is used.
++ */
++static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
++{
++	struct default_key_c *dkc;
++	const struct dm_default_key_cipher *cipher;
++	u8 key_bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
++	unsigned int key_size;
++	unsigned int dun_bytes;
++	unsigned long long tmpll;
++	char dummy;
++	int err;
++
++	if (argc < 5) {
++		ti->error = "Not enough arguments";
++		return -EINVAL;
++	}
++
++	dkc = kzalloc(sizeof(*dkc), GFP_KERNEL);
++	if (!dkc) {
++		ti->error = "Out of memory";
++		return -ENOMEM;
++	}
++	ti->private = dkc;
++	dkc->key_type = BLK_CRYPTO_KEY_TYPE_RAW;
++
++	/* <cipher> */
++	dkc->cipher_string = kstrdup(argv[0], GFP_KERNEL);
++	if (!dkc->cipher_string) {
++		ti->error = "Out of memory";
++		err = -ENOMEM;
++		goto bad;
++	}
++	cipher = lookup_cipher(dkc->cipher_string);
++	if (!cipher) {
++		ti->error = "Unsupported cipher";
++		err = -EINVAL;
++		goto bad;
++	}
++
++	/* <key> */
++	key_size = strlen(argv[1]);
++	if (key_size > 2 * BLK_CRYPTO_MAX_ANY_KEY_SIZE || key_size % 2) {
++		ti->error = "Invalid keysize";
++		err = -EINVAL;
++		goto bad;
++	}
++	key_size /= 2;
++	if (hex2bin(key_bytes, argv[1], key_size) != 0) {
++		ti->error = "Malformed key string";
++		err = -EINVAL;
++		goto bad;
++	}
++
++	/* <iv_offset> */
++	if (sscanf(argv[2], "%llu%c", &dkc->iv_offset, &dummy) != 1) {
++		ti->error = "Invalid iv_offset sector";
++		err = -EINVAL;
++		goto bad;
++	}
++
++	/* <dev_path> */
++	err = dm_get_device(ti, argv[3], dm_table_get_mode(ti->table),
++			    &dkc->dev);
++	if (err) {
++		ti->error = "Device lookup failed";
++		goto bad;
++	}
++
++	/* <start> */
++	if (sscanf(argv[4], "%llu%c", &tmpll, &dummy) != 1 ||
++	    tmpll != (sector_t)tmpll) {
++		ti->error = "Invalid start sector";
++		err = -EINVAL;
++		goto bad;
++	}
++	dkc->start = tmpll;
++
++	if (bdev_is_zoned(dkc->dev->bdev)) {
++		/*
++		 * All zone append writes to a zone of a zoned block device will
++		 * have the same BIO sector, the start of the zone. When the
++		 * cypher IV mode uses sector values, all data targeting a
++		 * zone will be encrypted using the first sector numbers of the
++		 * zone. This will not result in write errors but will
++		 * cause most reads to fail as reads will use the sector values
++		 * for the actual data locations, resulting in IV mismatch.
++		 * To avoid this problem, ask DM core to emulate zone append
++		 * operations with regular writes.
++		 */
++		DMDEBUG("Zone append operations will be emulated");
++		ti->emulate_zone_append = true;
++	}
++
++	/* optional arguments */
++	dkc->sector_size = SECTOR_SIZE;
++	if (argc > 5) {
++		err = default_key_ctr_optional(ti, argc - 5, &argv[5]);
++		if (err)
++			goto bad;
++	}
++	dkc->sector_bits = ilog2(dkc->sector_size);
++	if (ti->len & ((dkc->sector_size >> SECTOR_SHIFT) - 1)) {
++		ti->error = "Device size is not a multiple of sector_size";
++		err = -EINVAL;
++		goto bad;
++	}
++
++	dkc->max_dun = (dkc->iv_offset + ti->len - 1) >>
++		       (dkc->sector_bits - SECTOR_SHIFT);
++	dun_bytes = DIV_ROUND_UP(fls64(dkc->max_dun), 8);
++
++	err = blk_crypto_init_key(&dkc->key, key_bytes, key_size,
++				  dkc->key_type, cipher->mode_num,
++				  dun_bytes, dkc->sector_size);
++	if (err) {
++		ti->error = "Error initializing blk-crypto key";
++		goto bad;
++	}
++
++	err = blk_crypto_start_using_key(dkc->dev->bdev, &dkc->key);
++	if (err) {
++		ti->error = "Error starting to use blk-crypto";
++		goto bad;
++	}
++
++	ti->num_flush_bios = 1;
++
++	err = 0;
++	goto out;
++
++bad:
++	default_key_dtr(ti);
++out:
++	memzero_explicit(key_bytes, sizeof(key_bytes));
++	return err;
++}
++
++static int default_key_map(struct dm_target *ti, struct bio *bio)
++{
++	const struct default_key_c *dkc = ti->private;
++	sector_t sector_in_target;
++	u64 dun[BLK_CRYPTO_DUN_ARRAY_SIZE] = { 0 };
++
++	bio_set_dev(bio, dkc->dev->bdev);
++
++	/*
++	 * If the bio is a device-level request which doesn't target a specific
++	 * sector, there's nothing more to do.
++	 */
++	if (bio_sectors(bio) == 0)
++		return DM_MAPIO_REMAPPED;
++
++	/* Map the bio's sector to the underlying device. (512-byte sectors) */
++	sector_in_target = dm_target_offset(ti, bio->bi_iter.bi_sector);
++	bio->bi_iter.bi_sector = dkc->start + sector_in_target;
++
++	/*
++	 * If the bio should skip dm-default-key (i.e. if it's for an encrypted
++	 * file's contents), or if it doesn't have any data (e.g. if it's a
++	 * DISCARD request), there's nothing more to do.
++	 */
++	/* Upstream has no skip flag: file-content bios already carry a fscrypt context. */
++	if (bio_has_crypt_ctx(bio) || !bio_has_data(bio))
++		return DM_MAPIO_REMAPPED;
++
++	/*
++	 * Else, dm-default-key needs to set this bio's encryption context.
++	 * It must not already have one.
++	 */
++	if (WARN_ON_ONCE(bio_has_crypt_ctx(bio)))
++		return DM_MAPIO_KILL;
++
++	/* Calculate the DUN and enforce data-unit (crypto sector) alignment. */
++	dun[0] = dkc->iv_offset + sector_in_target; /* 512-byte sectors */
++	if (dun[0] & ((dkc->sector_size >> SECTOR_SHIFT) - 1))
++		return DM_MAPIO_KILL;
++	dun[0] >>= dkc->sector_bits - SECTOR_SHIFT; /* crypto sectors */
++
++	/*
++	 * This check isn't necessary as we should have calculated max_dun
++	 * correctly, but be safe.
++	 */
++	if (WARN_ON_ONCE(dun[0] > dkc->max_dun))
++		return DM_MAPIO_KILL;
++
++	bio_crypt_set_ctx(bio, &dkc->key, dun, GFP_NOIO);
++
++	/*
++	 * Since we've added an encryption context to the bio and
++	 * blk-crypto-fallback may be needed to process it, it's necessary to
++	 * use the fallback-aware bio submission code rather than
++	 * unconditionally returning DM_MAPIO_REMAPPED.
++	 *
++	 * To get the correct accounting for a dm target in the case where
++	 * __blk_crypto_submit_bio() doesn't take ownership of the bio (returns
++	 * true), call __blk_crypto_submit_bio() directly and return
++	 * DM_MAPIO_REMAPPED in that case, rather than relying on
++	 * blk_crypto_submit_bio() which calls submit_bio() in that case.
++	 */
++	if (__blk_crypto_submit_bio(bio))
++		return DM_MAPIO_REMAPPED;
++	return DM_MAPIO_SUBMITTED;
++}
++
++static void default_key_status(struct dm_target *ti, status_type_t type,
++			       unsigned int status_flags, char *result,
++			       unsigned int maxlen)
++{
++	const struct default_key_c *dkc = ti->private;
++	unsigned int sz = 0;
++	int num_feature_args = 0;
++
++	switch (type) {
++	case STATUSTYPE_INFO:
++	case STATUSTYPE_IMA:
++		result[0] = '\0';
++		break;
++
++	case STATUSTYPE_TABLE:
++		/* Omit the key for now. */
++		DMEMIT("%s - %llu %s %llu", dkc->cipher_string, dkc->iv_offset,
++		       dkc->dev->name, (unsigned long long)dkc->start);
++
++		num_feature_args += !!ti->num_discard_bios;
++		if (dkc->sector_size != SECTOR_SIZE)
++			num_feature_args += 2;
++		if (dkc->key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED)
++			num_feature_args += 1;
++		if (num_feature_args != 0) {
++			DMEMIT(" %d", num_feature_args);
++			if (ti->num_discard_bios)
++				DMEMIT(" allow_discards");
++			if (dkc->sector_size != SECTOR_SIZE) {
++				DMEMIT(" sector_size:%u", dkc->sector_size);
++				DMEMIT(" iv_large_sectors");
++			}
++			if (dkc->key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED)
++				DMEMIT(" wrappedkey_v0");
++		}
++		break;
++	}
++}
++
++static int default_key_prepare_ioctl(struct dm_target *ti,
++				     struct block_device **bdev,
++				     unsigned int cmd, unsigned long arg,
++				     bool *forward)
++{
++	const struct default_key_c *dkc = ti->private;
++	const struct dm_dev *dev = dkc->dev;
++
++	*bdev = dev->bdev;
++
++	/* Only pass ioctls through if the device sizes match exactly. */
++	if (dkc->start != 0 ||
++	    ti->len != bdev_nr_sectors(dev->bdev))
++		return 1;
++	return 0;
++}
++
++static int default_key_iterate_devices(struct dm_target *ti,
++				       iterate_devices_callout_fn fn,
++				       void *data)
++{
++	const struct default_key_c *dkc = ti->private;
++
++	return fn(ti, dkc->dev, dkc->start, ti->len, data);
++}
++
++static void default_key_io_hints(struct dm_target *ti,
++				 struct queue_limits *limits)
++{
++	const struct default_key_c *dkc = ti->private;
++	const unsigned int sector_size = dkc->sector_size;
++
++	limits->logical_block_size =
++		max_t(unsigned int, limits->logical_block_size, sector_size);
++	limits->physical_block_size =
++		max_t(unsigned int, limits->physical_block_size, sector_size);
++	limits->io_min = max_t(unsigned int, limits->io_min, sector_size);
++}
++
++#ifdef CONFIG_BLK_DEV_ZONED
++static int default_key_report_zones(struct dm_target *ti,
++		struct dm_report_zones_args *args, unsigned int nr_zones)
++{
++	struct default_key_c *dkc = ti->private;
++
++	return dm_report_zones(dkc->dev->bdev, dkc->start,
++			dkc->start + dm_target_offset(ti, args->next_sector),
++			args, nr_zones);
++}
++#else
++#define default_key_report_zones NULL
++#endif
++
++static struct target_type default_key_target = {
++	.name			= "default-key",
++	.version		= {2, 1, 0},
++	.features		= DM_TARGET_PASSES_CRYPTO | DM_TARGET_ZONED_HM,
++	.report_zones		= default_key_report_zones,
++	.module			= THIS_MODULE,
++	.ctr			= default_key_ctr,
++	.dtr			= default_key_dtr,
++	.map			= default_key_map,
++	.status			= default_key_status,
++	.prepare_ioctl		= default_key_prepare_ioctl,
++	.iterate_devices	= default_key_iterate_devices,
++	.io_hints		= default_key_io_hints,
++};
++
++static int __init dm_default_key_init(void)
++{
++	return dm_register_target(&default_key_target);
++}
++
++static void __exit dm_default_key_exit(void)
++{
++	dm_unregister_target(&default_key_target);
++}
++
++module_init(dm_default_key_init);
++module_exit(dm_default_key_exit);
++
++MODULE_AUTHOR("Paul Lawrence <paullawrence@google.com>");
++MODULE_AUTHOR("Paul Crowley <paulcrowley@google.com>");
++MODULE_AUTHOR("Eric Biggers <ebiggers@google.com>");
++MODULE_DESCRIPTION(DM_NAME " target for encrypting filesystem metadata");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/apple/isp/isp-drv.c b/drivers/media/platform/apple/isp/isp-drv.c
+index 8cd1dcc91..3d02bb385 100644
+--- a/drivers/media/platform/apple/isp/isp-drv.c
++++ b/drivers/media/platform/apple/isp/isp-drv.c
+@@ -657,6 +657,8 @@ static struct platform_driver apple_isp_driver = {
+ 		.name		= "apple-isp",
+ 		.of_match_table	= apple_isp_of_match,
+ 		.pm		= pm_ptr(&apple_isp_pm_ops),
++		/* Probing boots the ISP firmware; do not hold up the boot. */
++		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.probe	= apple_isp_probe,
+ 	.remove	= apple_isp_remove,
+diff --git a/drivers/media/platform/apple/isp/isp-v4l2.c b/drivers/media/platform/apple/isp/isp-v4l2.c
+index e06b4f1d5..3fc6264af 100644
+--- a/drivers/media/platform/apple/isp/isp-v4l2.c
++++ b/drivers/media/platform/apple/isp/isp-v4l2.c
+@@ -396,13 +396,22 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
+ 
+ int apple_isp_video_suspend(struct apple_isp *isp)
+ {
++	unsigned long flags;
++
+ 	/* Swap into STATE_SLEEPING as isp_vb2_buf_queue() submits on
+ 	 * STATE_STREAMING.
+ 	 */
+ 	if (test_bit(ISP_STATE_STREAMING, &isp->state)) {
+-		/* Signal buffers to be recycled for clean shutdown */
+-		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
+ 		apple_isp_stop_streaming(isp);
++
++		/* The driver keeps owning the queued buffers across the sleep:
++		 * those the firmware did not return go back to the pending
++		 * list, and resume submits them again.
++		 */
++		spin_lock_irqsave(&isp->buf_lock, flags);
++		list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
++		spin_unlock_irqrestore(&isp->buf_lock, flags);
++
+ 		set_bit(ISP_STATE_SLEEPING, &isp->state);
+ 	}
+ 
+@@ -411,10 +420,10 @@ int apple_isp_video_suspend(struct apple_isp *isp)
+ 
+ int apple_isp_video_resume(struct apple_isp *isp)
+ {
+-	if (test_bit(ISP_STATE_SLEEPING, &isp->state)) {
+-		clear_bit(ISP_STATE_SLEEPING, &isp->state);
+-		apple_isp_start_streaming(isp);
+-	}
++	/* If the camera does not come back, wake up a waiting reader. */
++	if (test_and_clear_bit(ISP_STATE_SLEEPING, &isp->state) &&
++	    apple_isp_start_streaming(isp))
++		vb2_queue_error(&isp->vbq);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 390256ed9..fd3527736 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -650,5 +650,12 @@ source "drivers/misc/pvpanic/Kconfig"
+ source "drivers/misc/mchp_pci1xxxx/Kconfig"
+ source "drivers/misc/keba/Kconfig"
+ source "drivers/misc/amd-sbi/Kconfig"
++config SUSPEND_NOTIFIER
++	tristate "Suspend/resume notifications for Android desktop"
++	depends on PM_SLEEP
++	help
++	  Provides /dev/suspend_notifier, which Android desktop's suspend
++	  notification service reads to learn about suspend and resume.
++
+ source "drivers/misc/rp1/Kconfig"
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index fed47c767..83b8fe25e 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -74,3 +74,4 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_SUSPEND_NOTIFIER) += suspend_notifier.o
+diff --git a/drivers/misc/suspend_notifier.c b/drivers/misc/suspend_notifier.c
+new file mode 100755
+index 000000000..84f4e4455
+--- /dev/null
++++ b/drivers/misc/suspend_notifier.c
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/suspend_notifier: tells one userspace reader about system suspend and resume.
++ *
++ * Android desktop's suspend_notification_service reads a 16-byte event
++ * { u64 type; u64 id; } with type 1 before suspend and 2 after resume. Before
++ * suspend the kernel waits up to 500 ms for the reader to write back the 8-byte
++ * id, so userspace can finish its pre-suspend work. Written for Inquiline Native
++ * to the same interface as Android's own suspend_notifier module.
++ */
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/spinlock.h>
++#include <linux/suspend.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#define EVENT_SUSPEND	1
++#define EVENT_RESUME	2
++#define ACK_TIMEOUT_MS	500
++
++struct sn_event {
++	u64 type;
++	u64 id;
++};
++
++static struct {
++	spinlock_t lock;	/* wait conditions take it, so never a sleeping lock */
++	struct sn_event event;
++	u64 next_id;
++	bool open;
++	bool event_ready;
++	bool acked;
++	wait_queue_head_t read_wq;
++	wait_queue_head_t ack_wq;
++	struct notifier_block nb;
++} sn;
++
++static bool sn_ack_done(void)
++{
++	bool done;
++
++	spin_lock_irq(&sn.lock);
++	done = !sn.open || sn.acked;
++	spin_unlock_irq(&sn.lock);
++	return done;
++}
++
++static int sn_pm_event(struct notifier_block *nb, unsigned long action, void *unused)
++{
++	long ret;
++
++	if (action != PM_SUSPEND_PREPARE && action != PM_POST_SUSPEND)
++		return NOTIFY_OK;
++
++	spin_lock_irq(&sn.lock);
++	sn.event.type = action == PM_SUSPEND_PREPARE ? EVENT_SUSPEND : EVENT_RESUME;
++	sn.event.id = sn.next_id++;
++	sn.event_ready = true;
++	sn.acked = false;
++	wake_up_interruptible(&sn.read_wq);
++	spin_unlock_irq(&sn.lock);
++
++	if (action != PM_SUSPEND_PREPARE)
++		return NOTIFY_OK;
++
++	ret = wait_event_interruptible_timeout(sn.ack_wq, sn_ack_done(),
++					       msecs_to_jiffies(ACK_TIMEOUT_MS));
++	spin_lock_irq(&sn.lock);
++	sn.event.id = 0;
++	spin_unlock_irq(&sn.lock);
++	if (ret == -ERESTARTSYS) {
++		pr_warn("suspend_notifier: interrupted waiting for userspace acknowledgment\n");
++		return notifier_from_errno(-EINTR);
++	}
++	if (ret == 0)
++		pr_err("suspend_notifier: timed out waiting for userspace acknowledgment\n");
++	return NOTIFY_OK;
++}
++
++static bool sn_event_ready(void)
++{
++	bool ready;
++
++	spin_lock_irq(&sn.lock);
++	ready = sn.event_ready;
++	spin_unlock_irq(&sn.lock);
++	return ready;
++}
++
++static ssize_t sn_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	struct sn_event ev;
++
++	if (count < sizeof(struct sn_event))
++		return -EINVAL;
++	if (wait_event_interruptible(sn.read_wq, sn_event_ready()))
++		return -EINTR;
++
++	spin_lock_irq(&sn.lock);
++	ev = sn.event;
++	sn.event_ready = false;
++	spin_unlock_irq(&sn.lock);
++	return copy_to_user(buf, &ev, sizeof(ev)) ? -EFAULT : sizeof(ev);
++}
++
++static ssize_t sn_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	u64 id;
++
++	if (count != sizeof(id))
++		return -EINVAL;
++	if (copy_from_user(&id, buf, sizeof(id)))
++		return -EFAULT;
++
++	spin_lock_irq(&sn.lock);
++	if (sn.event.id && sn.event.id == id) {
++		sn.acked = true;
++		wake_up_interruptible(&sn.ack_wq);
++	}
++	spin_unlock_irq(&sn.lock);
++	return sizeof(id);
++}
++
++static int sn_open(struct inode *inode, struct file *file)
++{
++	int ret = 0;
++
++	spin_lock_irq(&sn.lock);
++	if (sn.open)
++		ret = -EBUSY;
++	else
++		sn.open = true;
++	spin_unlock_irq(&sn.lock);
++	return ret;
++}
++
++static int sn_release(struct inode *inode, struct file *file)
++{
++	spin_lock_irq(&sn.lock);
++	sn.open = false;
++	wake_up_interruptible(&sn.ack_wq);
++	spin_unlock_irq(&sn.lock);
++	return 0;
++}
++
++static const struct file_operations sn_fops = {
++	.owner = THIS_MODULE,
++	.open = sn_open,
++	.release = sn_release,
++	.read = sn_read,
++	.write = sn_write,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice sn_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "suspend_notifier",
++	.fops = &sn_fops,
++};
++
++static int __init sn_init(void)
++{
++	int ret;
++
++	spin_lock_init(&sn.lock);
++	init_waitqueue_head(&sn.read_wq);
++	init_waitqueue_head(&sn.ack_wq);
++	sn.next_id = 1;
++	sn.nb.notifier_call = sn_pm_event;
++
++	ret = misc_register(&sn_misc);
++	if (ret)
++		return ret;
++	ret = register_pm_notifier(&sn.nb);
++	if (ret)
++		misc_deregister(&sn_misc);
++	return ret;
++}
++
++static void __exit sn_exit(void)
++{
++	unregister_pm_notifier(&sn.nb);
++	misc_deregister(&sn_misc);
++}
++
++module_init(sn_init);
++module_exit(sn_exit);
++MODULE_DESCRIPTION("Suspend/resume notifications for Android desktop userspace");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/apple/dockchannel.c b/drivers/soc/apple/dockchannel.c
+index 3557b1e4e..49aa65eb0 100644
+--- a/drivers/soc/apple/dockchannel.c
++++ b/drivers/soc/apple/dockchannel.c
+@@ -254,7 +254,14 @@ struct dockchannel *dockchannel_init(struct platform_device *pdev)
+ 		return ERR_PTR(dev_err_probe(dev, ret, "Failed to request TX IRQ"));
+ 
+ 	ret = devm_request_threaded_irq(dev, dockchannel->rx_irq, dockchannel_rx_irq,
+-					dockchannel_rx_irq_thread, IRQF_NO_AUTOEN,
++					dockchannel_rx_irq_thread,
++					/*
++					 * Keep RX live through suspend-to-idle: the coprocessor
++					 * keeps sending, and a FIFO interrupt that arrives while
++					 * the line is suspended is acked away and never comes
++					 * back, leaving keyboard and trackpad dead after resume.
++					 */
++					IRQF_NO_AUTOEN | IRQF_NO_SUSPEND,
+ 					"apple-dockchannel-rx", dockchannel);
+ 	if (ret)
+ 		return ERR_PTR(dev_err_probe(dev, ret, "Failed to request RX IRQ"));
+diff --git a/drivers/usb/gadget/Kconfig b/drivers/usb/gadget/Kconfig
+index 76521555e..56efb825b 100644
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -237,6 +237,17 @@ config USB_CONFIGFS
+ 	  appropriate symbolic links.
+ 	  For more information see Documentation/usb/gadget_configfs.rst.
+ 
++config ANDROID_USB_CONFIGFS_UEVENT
++	bool "Uevent notification of Gadget State"
++	depends on USB_CONFIGFS
++	help
++	  Enable uevent notifications to userspace when gadget state changes.
++	  The gadget can be in any of the following three states:
++	  "CONNECTED", "DISCONNECTED" or "CONFIGURED".
++	  Additionally, selecting this will create the android_usb class of
++	  devices, including a "state" attribute for the android_device which
++	  shows the gadget state.
++
+ config USB_CONFIGFS_SERIAL
+ 	bool "Generic serial bulk in/out"
+ 	depends on USB_CONFIGFS
+diff --git a/drivers/usb/gadget/Makefile b/drivers/usb/gadget/Makefile
+index 33f1ef91b..370b39303 100644
+--- a/drivers/usb/gadget/Makefile
++++ b/drivers/usb/gadget/Makefile
+@@ -8,5 +8,6 @@ subdir-ccflags-$(CONFIG_USB_GADGET_VERBOSE)	+= -DVERBOSE_DEBUG
+ obj-$(CONFIG_USB_LIBCOMPOSITE)	+= libcomposite.o
+ libcomposite-y			:= usbstring.o config.o epautoconf.o
+ libcomposite-y			+= composite.o functions.o configfs.o u_f.o
++libcomposite-$(CONFIG_ANDROID_USB_CONFIGFS_UEVENT) += android_configfs_uevent.o
+ 
+ obj-$(CONFIG_USB_GADGET)	+= udc/ function/ legacy/
+diff --git a/drivers/usb/gadget/android_configfs_uevent.c b/drivers/usb/gadget/android_configfs_uevent.c
+new file mode 100644
+index 000000000..2ae189c71
+--- /dev/null
++++ b/drivers/usb/gadget/android_configfs_uevent.c
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright 2011-2024 Google LLC
++ */
++#include "android_configfs_uevent.h"
++#include <linux/device.h>
++#include <linux/device/class.h>
++#include <linux/err.h>
++#include <linux/kdev_t.h>
++#include <linux/spinlock.h>
++
++static struct android_uevent_opts *android_opts;
++
++static DEFINE_SPINLOCK(opts_lock);
++static DEFINE_IDA(android_ida);
++
++static void android_work(struct work_struct *data)
++{
++	struct android_uevent_opts *opts = container_of(data,
++			struct android_uevent_opts, work);
++
++	char *disconnected_strs[2] = { "USB_STATE=DISCONNECTED", NULL };
++	char *connected_strs[2] = { "USB_STATE=CONNECTED", NULL };
++	char *configured_strs[2] = { "USB_STATE=CONFIGURED", NULL };
++	unsigned long flags;
++	bool disconnected = false;
++	bool connected = false;
++	bool configured = false;
++	bool uevent_sent = false;
++	struct device *dev;
++
++	/*
++	 * I believe locking is important due to the fact that we are checking
++	 * several conditions here, and if the state changes after checking one
++	 * we could potentially drop a uevent to userspace. Additionally, we
++	 * want to prevent teardown until after events are sent.
++	 */
++	spin_lock_irqsave(&opts_lock, flags);
++
++	/*
++	 * If the device does not exist, it means we were torn down after
++	 * scheduling this work, but before the work ran, so return to prevent
++	 * use after free.
++	 */
++	if (!opts->dev) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return;
++	}
++
++	/*
++	 * Cache the dev pointer in the locked area incase it gets cleared by
++	 * android_device_destroy() after we release the lock. The call to
++	 * flush_work in the cleanup path ensures we finish our work prior to
++	 * destroying the dev which we have cached the pointer to. Ideally,
++	 * this would be handled differently (using reference counting), but
++	 * for now this should work.
++	 */
++	dev = opts->dev;
++
++	if (opts->connected != opts->sw_connected) {
++		if (opts->connected)
++			connected = true;
++		else
++			disconnected = true;
++		opts->sw_connected = opts->connected;
++	}
++	if (opts->configured)
++		configured = true;
++
++	spin_unlock_irqrestore(&opts_lock, flags);
++
++	/*
++	 * This is an abuse of uevents, however the android userspace parses
++	 * the uevent string for information instead of reading the state from
++	 * sysfs entries. This is one of several things about this driver which
++	 * would need to change to upstream it. In an attempt to keep the
++	 * exising userspace api unmodified until either an upstream solution
++	 * is implemented or this functionality is otherwise replaced, leave
++	 * the pre-existing logic in place.
++	 */
++	if (connected) {
++		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
++				       connected_strs)) {
++			dev_err(dev, "Failed to send connected uevent\n");
++		} else {
++			dev_dbg(dev, "sent uevent %s\n", connected_strs[0]);
++			uevent_sent = true;
++		}
++	}
++
++	if (configured) {
++		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
++					configured_strs)) {
++			dev_err(dev, "Failed to send configured uevent\n");
++		} else {
++			dev_dbg(dev, "sent uevent %s\n", configured_strs[0]);
++			uevent_sent = true;
++		}
++	}
++
++	if (disconnected) {
++		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
++					disconnected_strs)) {
++			dev_err(dev, "Failed to send disconnected uevent\n");
++		} else {
++			dev_dbg(dev, "sent uevent %s\n", disconnected_strs[0]);
++			uevent_sent = true;
++		}
++	}
++
++	if (!uevent_sent) {
++		/*
++		 * This is an odd case, but not necessarily an error- the state
++		 * of the device may have changed since the work was scheduled,
++		 * and if the state changed, there is likely another scheduled
++		 *  work which will send a uevent.
++		 */
++		dev_dbg(dev, "did not send uevent\n");
++	}
++}
++
++static ssize_t state_show(struct device *pdev,
++		struct device_attribute *attr,
++		char *buf)
++{
++	struct android_uevent_opts *opts = dev_get_drvdata(pdev);
++	char *state = "DISCONNECTED";
++
++	if (opts->configured)
++		state = "CONFIGURED";
++	else if (opts->connected)
++		state = "CONNECTED";
++
++	return sysfs_emit(buf, "%s\n", state);
++}
++static DEVICE_ATTR_RO(state);
++
++static struct attribute *android_usb_attrs[] = {
++	&dev_attr_state.attr,
++	NULL,
++};
++
++ATTRIBUTE_GROUPS(android_usb);
++
++static struct class android_usb_class = {
++	.name = "android_usb",
++	.dev_groups = android_usb_groups,
++};
++
++int android_class_create(void)
++{
++	return class_register(&android_usb_class);
++}
++EXPORT_SYMBOL_GPL(android_class_create);
++
++void android_class_destroy(void)
++{
++	class_unregister(&android_usb_class);
++}
++EXPORT_SYMBOL_GPL(android_class_destroy);
++
++int android_device_create(struct android_uevent_opts *opts)
++{
++	unsigned long flags;
++	struct device *dev;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	INIT_WORK(&opts->work, android_work);
++
++	opts->device_id = ida_alloc(&android_ida, GFP_ATOMIC);
++	//Unlock prior to calling device_create() since it may sleep
++	spin_unlock_irqrestore(&opts_lock, flags);
++	if (opts->device_id < 0)
++		return opts->device_id;
++
++	dev = device_create(&android_usb_class, NULL, MKDEV(0, 0),
++			       opts, "android%d", opts->device_id);
++
++	spin_lock_irqsave(&opts_lock, flags);
++	if (IS_ERR(dev)) {
++		ida_free(&android_ida, opts->device_id);
++		opts->device_id = -1;
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return PTR_ERR(dev);
++	}
++	opts->dev = dev;
++	ida_init(&opts->function_ida);
++	if (!android_opts)
++		android_opts = opts;
++	spin_unlock_irqrestore(&opts_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(android_device_create);
++
++void android_device_destroy(struct android_uevent_opts *opts)
++{
++	unsigned long flags;
++	struct device *dev;
++
++	/*
++	 * This scheme is used to safely cleanup any remaining work. Once
++	 * opts->dev is set to NULL, any newly scheduled work will return
++	 * after getting the lock and checking for NULL. Any currently
++	 * running work finishes with the flush_work (the worker caches
++	 * opts->dev so it can continue), before we free the device.
++	 *
++	 * Ideally, this cleanup would be handled via reference counting, but
++	 * there are nuances around device destroy (or the fact that we are
++	 * currently statically allocating opts) which prevent this from
++	 * being implemented without a significant refactor.
++	 */
++	spin_lock_irqsave(&opts_lock, flags);
++	dev = opts->dev;
++	opts->dev = NULL;
++	spin_unlock_irqrestore(&opts_lock, flags);
++
++	flush_work(&opts->work);
++
++	spin_lock_irqsave(&opts_lock, flags);
++	if (opts->device_id >= 0)
++		ida_free(&android_ida, opts->device_id);
++
++	android_opts = NULL;
++	ida_destroy(&opts->function_ida);
++	spin_unlock_irqrestore(&opts_lock, flags);
++	/* May sleep, so not under the lock; every android%d shares devt 0. */
++	device_unregister(dev);
++}
++EXPORT_SYMBOL_GPL(android_device_destroy);
++
++static void __android_set_connected(struct android_uevent_opts *opts,
++		bool connected)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	// Don't send the uevent if connected state is not changed
++	if (opts->connected != connected) {
++		opts->connected = connected;
++		schedule_work(&opts->work);
++	}
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++
++static void __android_set_configured(struct android_uevent_opts *opts,
++		bool configured)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	// Don't send the uevent if configure state is not changed
++	if (opts->configured != configured) {
++		opts->configured = configured;
++		schedule_work(&opts->work);
++	}
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++
++void android_set_connected(struct android_uevent_opts *opts)
++{
++	__android_set_connected(opts, true);
++}
++EXPORT_SYMBOL_GPL(android_set_connected);
++
++void android_set_disconnected(struct android_uevent_opts *opts)
++{
++	__android_set_connected(opts, false);
++}
++EXPORT_SYMBOL_GPL(android_set_disconnected);
++
++void android_set_configured(struct android_uevent_opts *opts)
++{
++	__android_set_configured(opts, true);
++}
++EXPORT_SYMBOL_GPL(android_set_configured);
++
++void android_set_unconfigured(struct android_uevent_opts *opts)
++{
++	__android_set_configured(opts, false);
++}
++EXPORT_SYMBOL_GPL(android_set_unconfigured);
++
++struct device *android_create_function_device(char *name, void *drvdata,
++	       const struct attribute_group **groups)
++{
++	struct android_uevent_opts *opts;
++	struct device *dev;
++	unsigned long flags;
++	int id;
++
++	spin_lock_irqsave(&opts_lock, flags);
++	opts = android_opts;
++	if (IS_ERR_OR_NULL(opts) || IS_ERR_OR_NULL(opts->dev)) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return ERR_PTR(-ENODEV);
++	}
++
++	id = ida_alloc(&opts->function_ida, GFP_ATOMIC);
++	if (id < 0) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return ERR_PTR(id);
++	}
++	// device_create_with_groups can sleep, so we must unlock first
++	spin_unlock_irqrestore(&opts_lock, flags);
++	dev = device_create_with_groups(&android_usb_class, opts->dev,
++	       MKDEV(0, id), drvdata, groups, name);
++	return dev;
++}
++EXPORT_SYMBOL_GPL(android_create_function_device);
++
++void android_remove_function_device(struct device *dev)
++{
++	struct android_uevent_opts *opts;
++	unsigned long flags;
++
++	device_destroy(&android_usb_class, dev->devt);
++
++	spin_lock_irqsave(&opts_lock, flags);
++	opts = android_opts;
++	if (IS_ERR_OR_NULL(opts)) {
++		spin_unlock_irqrestore(&opts_lock, flags);
++		return;
++	}
++
++	ida_free(&opts->function_ida, MINOR(dev->devt));
++	spin_unlock_irqrestore(&opts_lock, flags);
++}
++EXPORT_SYMBOL_GPL(android_remove_function_device);
+diff --git a/drivers/usb/gadget/android_configfs_uevent.h b/drivers/usb/gadget/android_configfs_uevent.h
+new file mode 100644
+index 000000000..6a56efd74
+--- /dev/null
++++ b/drivers/usb/gadget/android_configfs_uevent.h
+@@ -0,0 +1,150 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright 2024 Google LLC
++ */
++#ifndef __ANDROID_CONFIGFS_UEVENT_H
++#define __ANDROID_CONFIGFS_UEVENT_H
++
++#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
++#include <linux/usb/android_configfs_uevent.h>
++
++/**
++ * android_class_create - essentially the __init() function for the
++ * configfs_uevent library, since it is not a standalone driver.
++ *
++ * Creates the android_usb class of device
++ *
++ * Returns: the result of class_register (0 for success, err otherwise)
++ */
++int android_class_create(void);
++
++/**
++ * android_class_destroy - essentially the __exit() function for the
++ * configfs_uevent library, since it is not a standalone driver.
++ *
++ * Removes the android_usb class of devices and performs any necessary
++ * cleanup.
++ */
++void android_class_destroy(void);
++
++/**
++ * android_device_create - Creates an android device instance and
++ * a state attribute file which can be read to determine the state of the
++ * usb gadget.
++ * @opts: contextual data for the configfs_uevent library.
++ *
++ * Note: the state file created by this function mimics the functionaltiy
++ * of the UDC driver and is likely redundant, but maintained for legacy
++ * support.
++ *
++ * The state can be one of "DISCONNECTED", "CONNECTED", or "CONFIGURED"
++ *
++ * Returns: 0 for success, or if an error is encountered during ida_allocation
++ * or device_creation, that error is returned.
++ */
++int android_device_create(struct android_uevent_opts *opts);
++
++/**
++ * android_device_destroy - Removes the android device instance and performs
++ * any necessary cleanup.
++ * @opts: contextual data for the configfs_uevent library.
++ */
++void android_device_destroy(struct android_uevent_opts *opts);
++
++/**
++ * android_set_connected - set the internal state of android_uevent_opts to
++ * connected and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when a usb_ctrlrequest
++ * is received by the gadget driver.
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_connected(struct android_uevent_opts *opts);
++
++/**
++ * android_set_disconnected - reset the internal state of android_uevent_opts to
++ * disconnected and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when the link is
++ * disconnected.
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_disconnected(struct android_uevent_opts *opts);
++
++/**
++ * android_set_configured - set the internal state of android_uevent_opts to
++ * configured and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when the configuration
++ * is applied to the gadget composite device
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_configured(struct android_uevent_opts *opts);
++
++/**
++ * android_set_unconfigured - reset the internal state of android_uevent_opts to
++ * unconfigured and schedule the work to emit a uevent with this status update.
++ * @opts: contextual data for the configfs_uevent library
++ *
++ * This should be called by the gadget composite driver when the gadget
++ * configuration is torn down.
++ *
++ * This function locks the android specific android_uevent_opts->lock and
++ * therefore should not require locking the containing composite device
++ * structure as the internal lock is also used in the teardown path of the
++ * composite driver in android_device_destroy().
++ */
++void android_set_unconfigured(struct android_uevent_opts *opts);
++
++#else
++
++static inline int android_class_create(void)
++{
++	return 0;
++}
++
++static inline void android_class_destroy(void)
++{
++}
++
++static inline int android_device_create(struct android_uevent_opts *opts)
++{
++	return 0;
++}
++
++static inline void android_device_destroy(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_connected(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_disconnected(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_configured(struct android_uevent_opts *opts)
++{
++}
++
++static inline void android_set_unconfigured(struct android_uevent_opts *opts)
++{
++}
++#endif /* CONFIG_ANDROID_USB_CONFIGFS_UEVENT */
++#endif /* __ANDROID_CONFIGFS_UEVENT_H */
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index df39e3487..0fbcea72d 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -22,6 +22,7 @@
+ #include <linux/unaligned.h>
+ 
+ #include "u_os_desc.h"
++#include "android_configfs_uevent.h"
+ 
+ /**
+  * struct usb_os_string - represents OS String to be reported by a gadget
+@@ -941,6 +942,7 @@ static void reset_config(struct usb_composite_dev *cdev)
+ 		bitmap_zero(f->endpoints, 32);
+ 	}
+ 	cdev->config = NULL;
++	android_set_unconfigured(&cdev->android_opts);
+ 	cdev->delayed_status = 0;
+ }
+ 
+@@ -1765,6 +1767,8 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 	struct usb_function		*iter;
+ 	u8				endp;
+ 
++	android_set_connected(&cdev->android_opts);
++
+ 	if (w_length > USB_COMP_EP0_BUFSIZ) {
+ 		if (ctrl->bRequestType & USB_DIR_IN) {
+ 			/* Cast away the const, we are going to overwrite on purpose. */
+@@ -1900,6 +1904,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 		spin_lock(&cdev->lock);
+ 		value = set_config(cdev, ctrl, w_value);
+ 		spin_unlock(&cdev->lock);
++		android_set_configured(&cdev->android_opts);
+ 		break;
+ 	case USB_REQ_GET_CONFIGURATION:
+ 		if (ctrl->bRequestType != USB_DIR_IN)
+@@ -2290,6 +2295,8 @@ static void __composite_disconnect(struct usb_gadget *gadget)
+ 	struct usb_composite_dev	*cdev = get_gadget_data(gadget);
+ 	unsigned long			flags;
+ 
++	android_set_disconnected(&cdev->android_opts);
++
+ 	/* REVISIT:  should we have config and device level
+ 	 * disconnect callbacks?
+ 	 */
+diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
+index dd6d6b111..2db873250 100644
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -11,6 +11,7 @@
+ #include <linux/usb/webusb.h>
+ #include "configfs.h"
+ #include "u_os_desc.h"
++#include "android_configfs_uevent.h"
+ 
+ static int check_user_usb_string(const char *name,
+ 		struct usb_gadget_strings *stringtab_dev)
+@@ -286,7 +287,8 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
+ 
+ 	mutex_lock(&gi->lock);
+ 
+-	if (!strlen(name)) {
++	/* Android's init writes "none" to detach the gadget. */
++	if (!strlen(name) || strcmp(name, "none") == 0) {
+ 		ret = unregister_gadget(gi);
+ 		if (ret)
+ 			goto err;
+@@ -2046,8 +2048,13 @@ static struct config_group *gadgets_make(
+ 	if (!gi->composite.gadget_driver.function)
+ 		goto out_free_driver_name;
+ 
++	if (android_device_create(&gi->cdev.android_opts))
++		goto out_free_function;
++
+ 	return &gi->group;
+ 
++out_free_function:
++	kfree(gi->composite.gadget_driver.function);
+ out_free_driver_name:
+ 	kfree(gi->composite.gadget_driver.driver.name);
+ err:
+@@ -2057,6 +2064,10 @@ static struct config_group *gadgets_make(
+ 
+ static void gadgets_drop(struct config_group *group, struct config_item *item)
+ {
++	struct gadget_info *gi = container_of(to_config_group(item),
++					      struct gadget_info, group);
++
++	android_device_destroy(&gi->cdev.android_opts);
+ 	config_item_put(item);
+ }
+ 
+@@ -2096,7 +2107,13 @@ static int __init gadget_cfs_init(void)
+ 
+ 	config_group_init(&gadget_subsys.su_group);
+ 
++	ret = android_class_create();
++	if (ret)
++		return ret;
++
+ 	ret = configfs_register_subsystem(&gadget_subsys);
++	if (ret)
++		android_class_destroy();
+ 	return ret;
+ }
+ module_init(gadget_cfs_init);
+@@ -2104,5 +2121,6 @@ module_init(gadget_cfs_init);
+ static void __exit gadget_cfs_exit(void)
+ {
+ 	configfs_unregister_subsystem(&gadget_subsys);
++	android_class_destroy();
+ }
+ module_exit(gadget_cfs_exit);
+diff --git a/include/linux/usb/android_configfs_uevent.h b/include/linux/usb/android_configfs_uevent.h
+new file mode 100644
+index 000000000..07b82dda4
+--- /dev/null
++++ b/include/linux/usb/android_configfs_uevent.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright 2024 Google LLC
++ */
++#ifndef _ANDROID_USB_CONFIGFS_UEVENT_H
++#define _ANDROID_USB_CONFIGFS_UEVENT_H
++
++#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
++#include <linux/device.h>
++#include <linux/workqueue.h>
++#include <linux/mutex.h>
++
++struct android_uevent_opts {
++	struct device *dev;
++	int device_id;
++	bool connected;
++	bool configured;
++	bool sw_connected;
++	struct work_struct work;
++	struct ida function_ida;
++};
++
++/**
++ * android_create_function_device - creates a device within the android_usb
++ * class with a new minor number.
++ * @name: the name for the device which is to be created
++ * @drvdata: the data to be added to the device for callbacks, can be NULL
++ * @groups: NULL-terminated list of attribute groups to be created, can be NULL
++ *
++ * This should be called by function drivers which wish to register a device
++ * within the android_usb class.
++ *
++ * Returns: a pointer to the newly created device upon success, or an ERR_PTR
++ * for the encountered error.
++ */
++struct device *android_create_function_device(char *name, void *drvdata,
++		const struct attribute_group **groups);
++
++/**
++ * android_remove_function_device - destroys a device which was created by
++ * calling android_create_function_device, and performs any necessary cleanup.
++ * @dev: the device to be destroyed
++ */
++void android_remove_function_device(struct device *dev);
++#else
++
++struct android_uevent_opts {};
++
++static inline struct device *android_create_function_device(char *name)
++{
++	return ERR_PTR(-ENODEV);
++}
++
++static inline void android_remove_function_device(struct device *dev)
++{
++}
++#endif /* CONFIG_ANDROID_USB_CONFIGFS_UEVENT */
++#endif /* _ANDROID_USB_CONFIGFS_UEVENT_H */
+diff --git a/include/linux/usb/composite.h b/include/linux/usb/composite.h
+index c18041faf..1e9b14185 100644
+--- a/include/linux/usb/composite.h
++++ b/include/linux/usb/composite.h
+@@ -28,6 +28,7 @@
+ #include <linux/usb/webusb.h>
+ #include <linux/log2.h>
+ #include <linux/configfs.h>
++#include <linux/usb/android_configfs_uevent.h>
+ 
+ /*
+  * USB function drivers should return USB_GADGET_DELAYED_STATUS if they
+@@ -499,6 +500,8 @@ struct usb_composite_dev {
+ 	/* protects deactivations and delayed_status counts*/
+ 	spinlock_t			lock;
+ 
++	struct android_uevent_opts	android_opts;
++
+ 	/* public: */
+ 	unsigned int			setup_pending:1;
+ 	unsigned int			os_desc_pending:1;
+diff --git a/include/uapi/linux/netfilter/xt_IDLETIMER.h b/include/uapi/linux/netfilter/xt_IDLETIMER.h
+index 7bfb31a66..104ac3250 100644
+--- a/include/uapi/linux/netfilter/xt_IDLETIMER.h
++++ b/include/uapi/linux/netfilter/xt_IDLETIMER.h
+@@ -33,7 +33,7 @@ struct idletimer_tg_info_v1 {
+ 
+ 	char label[MAX_IDLETIMER_LABEL_SIZE];
+ 
+-	__u8 send_nl_msg;   /* unused: for compatibility with Android */
++	__u8 send_nl_msg;
+ 	__u8 timer_type;
+ 
+ 	/* for kernel module internal use only */
+diff --git a/net/bluetooth/hci_core.c b/net/bluetooth/hci_core.c
+index b19e68844..3005eaf12 100644
+--- a/net/bluetooth/hci_core.c
++++ b/net/bluetooth/hci_core.c
+@@ -2814,6 +2814,14 @@ int hci_suspend_dev(struct hci_dev *hdev)
+ 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
+ 		return 0;
+ 
++	/* A user channel owner (the Android stack, Floss) drives the
++	 * controller itself: commands sent from here would answer to its
++	 * socket, time out, and leave the controller in a state the owner
++	 * does not know about.
++	 */
++	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
++		return 0;
++
+ 	/* If powering down don't attempt to suspend */
+ 	if (mgmt_powering_down(hdev))
+ 		return 0;
+@@ -2845,6 +2853,14 @@ int hci_resume_dev(struct hci_dev *hdev)
+ 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
+ 		return 0;
+ 
++	/* A user channel owner (the Android stack, Floss) drives the
++	 * controller itself: commands sent from here would answer to its
++	 * socket, time out, and leave the controller in a state the owner
++	 * does not know about.
++	 */
++	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
++		return 0;
++
+ 	/* If powering down don't attempt to resume */
+ 	if (mgmt_powering_down(hdev))
+ 		return 0;
+diff --git a/net/netfilter/xt_IDLETIMER.c b/net/netfilter/xt_IDLETIMER.c
+index bfcf2d44e..8cc821370 100644
+--- a/net/netfilter/xt_IDLETIMER.c
++++ b/net/netfilter/xt_IDLETIMER.c
+@@ -28,6 +28,11 @@
+ #include <linux/kobject.h>
+ #include <linux/workqueue.h>
+ #include <linux/sysfs.h>
++#include <linux/suspend.h>
++#include <net/sock.h>
++#include <net/inet_sock.h>
++
++#define NLMSG_MAX_SIZE 64
+ 
+ struct idletimer_tg {
+ 	struct list_head entry;
+@@ -38,15 +43,81 @@ struct idletimer_tg {
+ 	struct kobject *kobj;
+ 	struct device_attribute attr;
+ 
++	/* Android: radio activity notifications to netd (send_nl_msg). */
++	struct timespec64 delayed_timer_trigger;
++	struct timespec64 last_modified_timer;
++	struct timespec64 last_suspend_time;
++	struct notifier_block pm_nb;
++
++	int timeout;
+ 	unsigned int refcnt;
+ 	u8 timer_type;
++
++	bool work_pending;
++	bool send_nl_msg;
++	bool active;
++	uid_t uid;
++	bool suspend_time_valid;
+ };
+ 
+ static LIST_HEAD(idletimer_tg_list);
+ static DEFINE_MUTEX(list_mutex);
++static DEFINE_SPINLOCK(timestamp_lock);
+ 
+ static struct kobject *idletimer_tg_kobj;
+ 
++static bool check_for_delayed_trigger(struct idletimer_tg *timer,
++				      struct timespec64 *ts)
++{
++	bool state;
++	struct timespec64 temp;
++
++	spin_lock_bh(&timestamp_lock);
++	timer->work_pending = false;
++	if ((ts->tv_sec - timer->last_modified_timer.tv_sec) > timer->timeout ||
++	    timer->delayed_timer_trigger.tv_sec != 0) {
++		state = false;
++		temp.tv_sec = timer->timeout;
++		temp.tv_nsec = 0;
++		if (timer->delayed_timer_trigger.tv_sec != 0) {
++			temp = timespec64_add(timer->delayed_timer_trigger, temp);
++			*ts = temp;
++			timer->delayed_timer_trigger.tv_sec = 0;
++			timer->work_pending = true;
++			schedule_work(&timer->work);
++		} else {
++			*ts = timespec64_add(timer->last_modified_timer, temp);
++		}
++	} else {
++		state = timer->active;
++	}
++	spin_unlock_bh(&timestamp_lock);
++	return state;
++}
++
++static void notify_netlink_uevent(const char *iface, struct idletimer_tg *timer)
++{
++	char iface_msg[NLMSG_MAX_SIZE];
++	char state_msg[NLMSG_MAX_SIZE];
++	char timestamp_msg[NLMSG_MAX_SIZE];
++	char uid_msg[NLMSG_MAX_SIZE];
++	char *envp[] = { iface_msg, state_msg, timestamp_msg, uid_msg, NULL };
++	struct timespec64 ts;
++	bool state;
++
++	if (snprintf(iface_msg, NLMSG_MAX_SIZE, "INTERFACE=%s", iface) >= NLMSG_MAX_SIZE)
++		return;
++	ts = ktime_to_timespec64(ktime_get_boottime());
++	state = check_for_delayed_trigger(timer, &ts);
++	snprintf(state_msg, NLMSG_MAX_SIZE, "STATE=%s", state ? "active" : "inactive");
++	if (state)
++		snprintf(uid_msg, NLMSG_MAX_SIZE, "UID=%u", timer->uid);
++	else
++		snprintf(uid_msg, NLMSG_MAX_SIZE, "UID=");
++	snprintf(timestamp_msg, NLMSG_MAX_SIZE, "TIME_NS=%llu", timespec64_to_ns(&ts));
++	kobject_uevent_env(idletimer_tg_kobj, KOBJ_CHANGE, envp);
++}
++
+ static
+ struct idletimer_tg *__idletimer_tg_find_by_label(const char *label)
+ {
+@@ -67,11 +138,13 @@ static ssize_t idletimer_tg_show(struct device *dev,
+ 	unsigned long expires = 0;
+ 	struct timespec64 ktimespec = {};
+ 	long time_diff = 0;
++	bool send_nl_msg = false;
+ 
+ 	mutex_lock(&list_mutex);
+ 
+ 	timer =	__idletimer_tg_find_by_label(attr->attr.name);
+ 	if (timer) {
++		send_nl_msg = timer->send_nl_msg;
+ 		if (timer->timer_type & XT_IDLETIMER_ALARM) {
+ 			ktime_t expires_alarm = alarm_expires_remaining(&timer->alarm);
+ 			ktimespec = ktime_to_timespec64(expires_alarm);
+@@ -87,6 +160,9 @@ static ssize_t idletimer_tg_show(struct device *dev,
+ 	if (time_after(expires, jiffies) || ktimespec.tv_sec > 0)
+ 		return sysfs_emit(buf, "%ld\n", time_diff);
+ 
++	if (send_nl_msg)
++		return sysfs_emit(buf, "0 %d\n", jiffies_to_msecs(jiffies - expires) / 1000);
++
+ 	return sysfs_emit(buf, "0\n");
+ }
+ 
+@@ -96,6 +172,9 @@ static void idletimer_tg_work(struct work_struct *work)
+ 						  work);
+ 
+ 	sysfs_notify(idletimer_tg_kobj, NULL, timer->attr.attr.name);
++
++	if (timer->send_nl_msg)
++		notify_netlink_uevent(timer->attr.attr.name, timer);
+ }
+ 
+ static void idletimer_tg_expired(struct timer_list *t)
+@@ -104,7 +183,92 @@ static void idletimer_tg_expired(struct timer_list *t)
+ 
+ 	pr_debug("timer %s expired\n", timer->attr.attr.name);
+ 
++	spin_lock_bh(&timestamp_lock);
++	timer->active = false;
++	timer->work_pending = true;
+ 	schedule_work(&timer->work);
++	spin_unlock_bh(&timestamp_lock);
++}
++
++/* jiffies stop during suspend: move the timer by the time spent asleep. */
++static int idletimer_resume(struct notifier_block *notifier,
++			    unsigned long pm_event, void *unused)
++{
++	struct idletimer_tg *timer = container_of(notifier, struct idletimer_tg, pm_nb);
++	unsigned long time_diff, now = jiffies;
++	struct timespec64 ts;
++
++	switch (pm_event) {
++	case PM_SUSPEND_PREPARE:
++		timer->last_suspend_time = ktime_to_timespec64(ktime_get_boottime());
++		timer->suspend_time_valid = true;
++		break;
++	case PM_POST_SUSPEND:
++		if (!timer->suspend_time_valid)
++			break;
++		timer->suspend_time_valid = false;
++
++		spin_lock_bh(&timestamp_lock);
++		if (timer->active && time_after(timer->timer.expires, now)) {
++			ts = ktime_to_timespec64(ktime_get_boottime());
++			ts = timespec64_sub(ts, timer->last_suspend_time);
++			time_diff = timespec64_to_jiffies(&ts);
++			if (timer->timer.expires > time_diff + now) {
++				mod_timer_pending(&timer->timer, timer->timer.expires - time_diff);
++			} else {
++				timer_delete(&timer->timer);
++				timer->timer.expires = 0;
++				timer->active = false;
++				timer->work_pending = true;
++				schedule_work(&timer->work);
++			}
++		}
++		spin_unlock_bh(&timestamp_lock);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static void idletimer_android_init(struct idletimer_tg *timer, int timeout, bool send_nl_msg)
++{
++	timer->send_nl_msg = send_nl_msg;
++	timer->active = true;
++	timer->timeout = timeout;
++	timer->delayed_timer_trigger.tv_sec = 0;
++	timer->delayed_timer_trigger.tv_nsec = 0;
++	timer->work_pending = false;
++	timer->uid = 0;
++	timer->last_modified_timer = ktime_to_timespec64(ktime_get_boottime());
++	timer->suspend_time_valid = false;
++	timer->pm_nb.notifier_call = idletimer_resume;
++	/* alarm timers use boottime and need no correction (v1 is not zeroed) */
++	if (!(timer->timer_type & XT_IDLETIMER_ALARM) && register_pm_notifier(&timer->pm_nb))
++		pr_warn("xt_IDLETIMER: failed to register pm notifier\n");
++}
++
++static void reset_timer(struct idletimer_tg *timer, __u32 timeout, struct sk_buff *skb)
++{
++	unsigned long now = jiffies;
++	bool timer_prev;
++
++	spin_lock_bh(&timestamp_lock);
++	timer_prev = timer->active;
++	timer->active = true;
++	if (!timer_prev || time_before(timer->timer.expires, now)) {
++		/* the uid that woke the radio up */
++		if (skb && skb->sk)
++			timer->uid = from_kuid_munged(current_user_ns(),
++						      sk_uid(skb_to_full_sk(skb)));
++		if (timer->work_pending) {
++			timer->delayed_timer_trigger = timer->last_modified_timer;
++		} else {
++			timer->work_pending = true;
++			schedule_work(&timer->work);
++		}
++	}
++	timer->last_modified_timer = ktime_to_timespec64(ktime_get_boottime());
++	mod_timer(&timer->timer, secs_to_jiffies(timeout) + now);
++	spin_unlock_bh(&timestamp_lock);
+ }
+ 
+ static void idletimer_tg_alarmproc(struct alarm *alarm, ktime_t now)
+@@ -179,6 +343,7 @@ static int idletimer_tg_create(struct idletimer_tg_info *info)
+ 
+ 	timer_setup(&info->timer->timer, idletimer_tg_expired, 0);
+ 	info->timer->refcnt = 1;
++	idletimer_android_init(info->timer, info->timeout, false);
+ 
+ 	INIT_WORK(&info->timer->work, idletimer_tg_work);
+ 
+@@ -231,6 +396,7 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
+ 	pr_debug("timer type value is %u", info->timer_type);
+ 	info->timer->timer_type = info->timer_type;
+ 	info->timer->refcnt = 1;
++	idletimer_android_init(info->timer, info->timeout, info->send_nl_msg != 0);
+ 
+ 	INIT_WORK(&info->timer->work, idletimer_tg_work);
+ 
+@@ -266,8 +432,7 @@ static unsigned int idletimer_tg_target(struct sk_buff *skb,
+ 	pr_debug("resetting timer %s, timeout period %u\n",
+ 		 info->label, info->timeout);
+ 
+-	mod_timer(&info->timer->timer,
+-		  secs_to_jiffies(info->timeout) + jiffies);
++	reset_timer(info->timer, info->timeout, skb);
+ 
+ 	return XT_CONTINUE;
+ }
+@@ -286,8 +451,7 @@ static unsigned int idletimer_tg_target_v1(struct sk_buff *skb,
+ 	if (info->timer->timer_type & XT_IDLETIMER_ALARM) {
+ 		idletimer_start_alarm_sec(info->timer, info->timeout);
+ 	} else {
+-		mod_timer(&info->timer->timer,
+-				secs_to_jiffies(info->timeout) + jiffies);
++		reset_timer(info->timer, info->timeout, skb);
+ 	}
+ 
+ 	return XT_CONTINUE;
+@@ -337,8 +501,7 @@ static int idletimer_tg_checkentry(const struct xt_tgchk_param *par)
+ 		}
+ 
+ 		info->timer->refcnt++;
+-		mod_timer(&info->timer->timer,
+-			  secs_to_jiffies(info->timeout) + jiffies);
++		reset_timer(info->timer, info->timeout, NULL);
+ 
+ 		pr_debug("increased refcnt of timer %s to %u\n",
+ 			 info->label, info->timer->refcnt);
+@@ -362,8 +525,8 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
+ 
+ 	pr_debug("checkentry targinfo%s\n", info->label);
+ 
+-	if (info->send_nl_msg)
+-		return -EOPNOTSUPP;
++	if (info->send_nl_msg > 1)
++		return -EINVAL;
+ 
+ 	ret = idletimer_tg_helper((struct idletimer_tg_info *)info);
+ 	if(ret < 0)
+@@ -399,8 +562,7 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
+ 				idletimer_start_alarm_ktime(info->timer, tout);
+ 			}
+ 		} else {
+-				mod_timer(&info->timer->timer,
+-					secs_to_jiffies(info->timeout) + jiffies);
++			reset_timer(info->timer, info->timeout, NULL);
+ 		}
+ 		pr_debug("increased refcnt of timer %s to %u\n",
+ 			 info->label, info->timer->refcnt);
+@@ -437,6 +599,10 @@ static void idletimer_tg_destroy(const struct xt_tgdtor_param *par)
+ 	list_del(&info->timer->entry);
+ 	mutex_unlock(&list_mutex);
+ 
++	/* stop idletimer_resume() before the timer goes away */
++	if (!(info->timer->timer_type & XT_IDLETIMER_ALARM))
++		unregister_pm_notifier(&info->timer->pm_nb);
++
+ 	timer_shutdown_sync(&info->timer->timer);
+ 	cancel_work_sync(&info->timer->work);
+ 	sysfs_remove_file(idletimer_tg_kobj, &info->timer->attr.attr);
+@@ -464,6 +630,10 @@ static void idletimer_tg_destroy_v1(const struct xt_tgdtor_param *par)
+ 	list_del(&info->timer->entry);
+ 	mutex_unlock(&list_mutex);
+ 
++	/* stop idletimer_resume() before the timer goes away */
++	if (!(info->timer->timer_type & XT_IDLETIMER_ALARM))
++		unregister_pm_notifier(&info->timer->pm_nb);
++
+ 	if (info->timer->timer_type & XT_IDLETIMER_ALARM) {
+ 		alarm_cancel(&info->timer->alarm);
+ 	} else {
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index ce864cc20..8849d36ea 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -66,7 +66,11 @@
+ #include <linux/firmware.h>
+ #include <linux/fs.h>
+ #include <linux/i2c.h>
++#include <linux/iio/buffer.h>
++#include <linux/iio/buffer_impl.h>
+ #include <linux/iio/iio.h>
++#include <linux/iio/kfifo_buf.h>
++#include <linux/suspend.h>
+ #include <linux/iio/types.h>
+ #include <linux/interrupt.h>
+ #include <linux/io-pgtable.h>
+@@ -141,6 +145,14 @@ const u32 BINDINGS_IIO_CHAN_INFO_RAW = IIO_CHAN_INFO_RAW;
+ const u32 BINDINGS_IIO_CHAN_INFO_PROCESSED = IIO_CHAN_INFO_PROCESSED;
+ const u32 BINDINGS_IIO_ANGL = IIO_ANGL;
+ const u32 BINDINGS_IIO_LIGHT = IIO_LIGHT;
++const u32 BINDINGS_IIO_CHAN_INFO_SCALE = IIO_CHAN_INFO_SCALE;
++const u32 BINDINGS_IIO_CHAN_INFO_SAMP_FREQ = IIO_CHAN_INFO_SAMP_FREQ;
++const u32 BINDINGS_IIO_ACCEL = IIO_ACCEL;
++const u32 BINDINGS_IIO_ANGL_VEL = IIO_ANGL_VEL;
++const u32 BINDINGS_IIO_TIMESTAMP = IIO_TIMESTAMP;
++const u32 BINDINGS_IIO_MOD_X = IIO_MOD_X;
++const u32 BINDINGS_IIO_MOD_Y = IIO_MOD_Y;
++const u32 BINDINGS_IIO_MOD_Z = IIO_MOD_Z;
+ 
+ const xa_mark_t RUST_CONST_HELPER_XA_PRESENT = XA_PRESENT;
+ 
+diff --git a/sound/soc/apple/aop_audio.rs b/sound/soc/apple/aop_audio.rs
+index 04b756c2e..28d67204c 100644
+--- a/sound/soc/apple/aop_audio.rs
++++ b/sound/soc/apple/aop_audio.rs
+@@ -855,9 +855,11 @@ impl SndSocAopDriver {
+     fn new(data: Arc<SndSocAopData>) -> Result<Self> {
+         let mut this = SndSocAopDriver(ptr::null_mut());
+         let ret = unsafe {
++            // Fixed index 2: the AOP mics often probe before macaudio, and on Android the
++            // audio policy addresses the jack codec as card 0. Keep macaudio at 0.
+             bindings::snd_card_new(
+                 data.dev.as_raw(),
+-                -1,
++                2,
+                 ptr::null(),
+                 THIS_MODULE.as_ptr(),
+                 0,
+diff --git a/sound/soc/apple/macaudio.c b/sound/soc/apple/macaudio.c
+index 2f26adc5b..8cfd8b870 100644
+--- a/sound/soc/apple/macaudio.c
++++ b/sound/soc/apple/macaudio.c
+@@ -849,9 +849,15 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
+ 		return 0;
+ 	}
+ 
++	/*
++	 * The only non-sense capture path is the headset mic, a single ADC
++	 * channel on the jack codec. Advertise that up front; otherwise the
++	 * FE offers up to 32 channels and a stereo request fails at hw_params.
++	 */
+ 	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+ 					   SNDRV_PCM_HW_PARAM_CHANNELS,
+-					   0, ma->max_channels);
++					   0, substream->stream == SNDRV_PCM_STREAM_CAPTURE ?
++					   1 : ma->max_channels);
+ 	if (ret < 0)
+ 		return ret;
+ 

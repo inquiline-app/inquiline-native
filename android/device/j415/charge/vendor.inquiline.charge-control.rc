@@ -1,0 +1,9 @@
+service vendor.inquiline.charge-control /vendor/bin/hw/vendor.inquiline.charge-control
+    class hal
+    user system
+    group system
+
+# The HAL writes the SMC charge limit as user system.
+on boot
+    chown system system /sys/class/power_supply/macsmc-battery/charge_control_end_threshold
+    chmod 0664 /sys/class/power_supply/macsmc-battery/charge_control_end_threshold

@@ -1,0 +1,99 @@
+; Inquiline Native: SELinux additions for the MacBook Air M2 (J415).
+; Appended to the Googlebook vendor policy (vendor_sepolicy.cil) and compiled with the
+; platform policy exactly as init does (secilc), see sepolicy.sh.
+
+; Graphics: apps share memfd-backed buffers from the gralloc allocator.
+(allow platform_app hal_graphics_allocator_default (memfd_file (read write map getattr)))
+(allow priv_app hal_graphics_allocator_default (memfd_file (read write map getattr)))
+(allow priv_app_36 hal_graphics_allocator_default (memfd_file (read write map getattr)))
+; init starts the allocator; without noatsecure the linker ignores its LD_PRELOAD.
+(allow init hal_graphics_allocator_default (process (noatsecure)))
+; The composer sets the panel backlight through sysfs.
+(allow hal_graphics_composer_default sysfs_gpu (file (read write open getattr)))
+
+; The kernel has no ashmem; vendor init switches Android's shared memory to memfd.
+(allow vendor_init use_memfd_prop (property_service (set)))
+
+; Bluetooth HAL reaches the gbhci pty through its link in /data/vendor/gbhci.
+(allow hal_bluetooth_default vendor_data_file (lnk_file (read)))
+(allow hal_bluetooth_default devpts (chr_file (read write open ioctl getattr)))
+
+; genfscon paths are prefixes: this policy has genfs_seclabel_wildcard, which adds the "*".
+; Keyboard backlight: a PWM LED outside any input device, labelled like other LEDs;
+; system_server's keyboard backlight control reads and sets it.
+(genfscon sysfs "/devices/platform/led-controller/leds" (u object_r sysfs_leds ((s0) (s0))))
+(allow system_server sysfs_leds (file (read write open getattr)))
+(allow system_server sysfs_leds (dir (search read open getattr)))
+(allow system_server sysfs_leds (lnk_file (read getattr)))
+
+; Battery (asahi macsmc-power) gets the label Android gives a phone's battery.
+(genfscon sysfs "/devices/platform/soc/23e400000.smc/macsmc-power/power_supply" (u object_r vendor_sysfs_battery_supply ((s0) (s0))))
+
+; Charge limit HAL (vendor.inquiline.charge-control): its own domain, with the rights the stock
+; Qualcomm charge-control HAL has for the same interface; it writes the battery's
+; charge_control_end_threshold (labelled vendor_sysfs_battery_supply above).
+(type hal_inquiline_charge)
+(roletype object_r hal_inquiline_charge)
+(type hal_inquiline_charge_exec)
+(roletype object_r hal_inquiline_charge_exec)
+(typeattributeset domain (hal_inquiline_charge))
+(typeattributeset hal_desktop_charge_control (hal_inquiline_charge))
+(typeattributeset file_type (hal_inquiline_charge_exec))
+(typeattributeset exec_type (hal_inquiline_charge_exec))
+(typeattributeset vendor_file_type (hal_inquiline_charge_exec))
+(allow init hal_inquiline_charge_exec (file (read getattr map execute open)))
+(allow init hal_inquiline_charge (process (transition siginh rlimitinh)))
+(dontaudit init hal_inquiline_charge (process (noatsecure)))
+(allow hal_inquiline_charge hal_inquiline_charge_exec (file (read getattr map execute open entrypoint)))
+(typetransition init hal_inquiline_charge_exec process hal_inquiline_charge)
+(allow hal_inquiline_charge servicemanager (binder (call transfer)))
+(allow servicemanager hal_inquiline_charge (binder (transfer)))
+(allow hal_inquiline_charge servicemanager (fd (use)))
+(allow hal_inquiline_charge sysfs (dir (search read open getattr)))
+(allow hal_inquiline_charge vendor_sysfs_battery_supply (dir (search)))
+(allow hal_inquiline_charge vendor_sysfs_battery_supply (file (read write open getattr)))
+
+; Ambient light and lid angle sensors (asahi AOP IIO drivers on the M2 SoC). The sensors HAL
+; (sensors.inquiline in the multihal) finds them through /sys/bus/iio/devices, whose entries
+; are sysfs symlinks.
+(genfscon sysfs "/devices/platform/soc/24ac00000.aop/als" (u object_r sysfs_iio_devices ((s0) (s0))))
+(genfscon sysfs "/devices/platform/soc/24ac00000.aop/las" (u object_r sysfs_iio_devices ((s0) (s0))))
+; Accelerometer and gyroscope: read from /dev/iio:deviceN (iio_device); the HAL sets the rate
+; and enables the buffer in sysfs.
+(genfscon sysfs "/devices/platform/soc/24ac00000.aop/accel" (u object_r sysfs_iio_devices ((s0) (s0))))
+(genfscon sysfs "/devices/platform/soc/24ac00000.aop/gyro" (u object_r sysfs_iio_devices ((s0) (s0))))
+(allow hal_sensors_default sysfs_iio_devices (file (write)))
+(allow hal_sensors_default sysfs (lnk_file (read getattr)))
+; The vendor init file points /dev/tpm0 at /dev/null during post-fs (no security chip on a
+; Mac; see vm-absent-hardware.rc) and removes the link again at post-fs-data.
+(allow vendor_init tpm_char_device (lnk_file (unlink)))
+
+; Bluetooth bridge (vendor.gbhci): hands the kernel's controller (hci0, user channel) to the
+; Bluetooth HAL as a pseudo-terminal, reached through a link in /data/vendor/gbhci.
+(type inquiline_gbhci)
+(roletype object_r inquiline_gbhci)
+(type inquiline_gbhci_exec)
+(roletype object_r inquiline_gbhci_exec)
+(typeattributeset domain (inquiline_gbhci))
+(typeattributeset file_type (inquiline_gbhci_exec))
+(typeattributeset exec_type (inquiline_gbhci_exec))
+(typeattributeset vendor_file_type (inquiline_gbhci_exec))
+(allow init inquiline_gbhci_exec (file (read getattr map execute open)))
+(allow init inquiline_gbhci (process (transition siginh rlimitinh)))
+(dontaudit init inquiline_gbhci (process (noatsecure)))
+(allow inquiline_gbhci inquiline_gbhci_exec (file (read getattr map execute open entrypoint)))
+(typetransition init inquiline_gbhci_exec process inquiline_gbhci)
+(allow inquiline_gbhci self (capability (net_admin net_raw chown fowner)))
+(allow inquiline_gbhci self (bluetooth_socket (create bind ioctl read write getattr setopt getopt)))
+(allow inquiline_gbhci ptmx_device (chr_file (read write open ioctl getattr)))
+(allow inquiline_gbhci devpts (dir (search getattr)))
+(allow inquiline_gbhci devpts (chr_file (read write open ioctl getattr setattr)))
+(allow inquiline_gbhci system_data_root_file (dir (search)))
+(allow inquiline_gbhci vendor_data_file (dir (search getattr write add_name remove_name)))
+(allow inquiline_gbhci vendor_data_file (lnk_file (create read getattr unlink)))
+(allow inquiline_gbhci kmsg_device (chr_file (write open getattr)))
+
+; Boot log (inqinit): its child process keeps copying kernel messages to the unused recovery_a
+; partition after this policy is loaded. It runs as "kernel", with both devices already open.
+(allow kernel device (chr_file (read)))
+(allow kernel device (blk_file (write)))

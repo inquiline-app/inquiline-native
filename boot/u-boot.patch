@@ -1,0 +1,12 @@
+diff --git a/board/apple/mac/mac.env b/board/apple/mac/mac.env
+index 4df60beb..9677abc7 100644
+--- a/board/apple/mac/mac.env
++++ b/board/apple/mac/mac.env
+@@ -1,4 +1,5 @@
+ stdin=serial,usbkbd,spikbid,mtpkbd
+-stdout=vidconsole,serial
+-stderr=vidconsole,serial
++stdout=serial
++stderr=serial
+ boot_targets=nvme usb
++silent=1

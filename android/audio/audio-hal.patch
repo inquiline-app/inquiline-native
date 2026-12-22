@@ -1,0 +1,108 @@
+diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
+index 8a35a73f..32700454 100644
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -33,6 +33,7 @@ using aidl::android::hardware::audio::common::isBitPositionFlagSet;
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+ using aidl::android::hardware::audio::core::StreamDescriptor;
++using aidl::android::media::audio::common::AudioDeviceDescription;
+ using aidl::android::media::audio::common::AudioInputFlags;
+ using aidl::android::media::audio::common::AudioIoFlags;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
+@@ -154,7 +155,13 @@ int32_t ModulePrimary::getNominalLatencyMs(const AudioPortConfig& portConfig) {
+     // the virtual Android device implementation to pass CTS. Hardware implementations
+     // should have significantly lower latency.
+     static constexpr int32_t kStandardLatencyMs = 85;
+-    return hasMmapFlag(portConfig.flags.value()) ? kLowLatencyMs : kStandardLatencyMs;
++    // The framework takes one HAL buffer from every app at once, so an app whose own buffer is
++    // smaller gets silence for the rest. Below the normal mixer's 20 ms the framework also
++    // starts its fast mixer, which serves low latency apps every HAL buffer.
++    static constexpr int32_t kOutputLatencyMs = 10;
++    const auto& flags = portConfig.flags.value();
++    if (hasMmapFlag(flags)) return kLowLatencyMs;
++    return flags.getTag() == AudioIoFlags::output ? kOutputLatencyMs : kStandardLatencyMs;
+ }
+ 
+ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig& in_config,
+@@ -169,4 +176,17 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++ndk::ScopedAStatus ModulePrimary::populateConnectedDevicePort(AudioPort* audioPort,
++                                                             int32_t nextPortId) {
++    // An analog wired device (3.5 mm jack) is on the same ALSA card as the built-in speaker
++    // and microphone. Its port keeps the profiles from the configuration, as described for
++    // analog headsets in Module::connectExternalDevice.
++    if (audioPort->ext.getTag() == AudioPortExt::device &&
++        audioPort->ext.get<AudioPortExt::device>().device.type.connection ==
++                AudioDeviceDescription::CONNECTION_ANALOG) {
++        return ndk::ScopedAStatus::ok();
++    }
++    return Module::populateConnectedDevicePort(audioPort, nextPortId);
++}
++
+ }  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/alsa/StreamAlsaBase.cpp b/audio/aidl/default/alsa/StreamAlsaBase.cpp
+index d0676b0b..36b75db1 100644
+--- a/audio/aidl/default/alsa/StreamAlsaBase.cpp
++++ b/audio/aidl/default/alsa/StreamAlsaBase.cpp
+@@ -126,7 +126,8 @@ ndk::ScopedAStatus StreamAlsaBase::setGain(float gain) {
+                     true /*require_exact_match*/);
+         } else {
+             proxy = alsa::openProxyForAttachedDevice(
+-                    device, const_cast<struct pcm_config*>(&mConfig.value()), mBufferSizeFrames);
++                    device, const_cast<struct pcm_config*>(&mConfig.value()),
++                    mIsInput ? mBufferSizeFrames : 4 * mBufferSizeFrames);
+         }
+         if (proxy.get() == nullptr) {
+             return ::android::NO_INIT;
+diff --git a/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp b/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp
+index d727dae3..14b5ae30 100644
+--- a/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp
++++ b/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp
+@@ -42,7 +42,8 @@ std::optional<struct pcm_config> StreamAlsaNonBlock::generatePcmConfig(StreamCon
+     auto config = alsa::getPcmConfig(*context, kIsInput);
+     if (!config) return config;
+     config->period_size = context->getBufferSizeInFrames();
+-    config->period_count = 2;
++    // Output buffers are short; eight of them (80 ms) in the ring cover a late writer.
++    config->period_count = kIsInput ? 2 : 8;
+     if (!kIsInput) {
+         // Prevent kernel stalls from XRUN recovery: disable the stop threshold
+         // and rely on the ALSA driver to automatically insert silence on underrun.
+diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
+index 0d2bf67c..c1997b79 100644
+--- a/audio/aidl/default/include/core-impl/ModulePrimary.h
++++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
+@@ -52,6 +52,9 @@ class ModulePrimary final : public Module {
+             int32_t bufferSizeFrames, int32_t frameSizeBytes, MmapBufferDescriptor* desc) override;
+     int32_t getNominalLatencyMs(
+             const ::aidl::android::media::audio::common::AudioPortConfig& portConfig) override;
++    ndk::ScopedAStatus populateConnectedDevicePort(
++            ::aidl::android::media::audio::common::AudioPort* audioPort,
++            int32_t nextPortId) override;
+ 
+   private:
+     ChildInterface<ITelephony> mTelephony;
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index cbcefde7..f4321a94 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -89,6 +89,16 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+ 
+ ::android::status_t StreamPrimary::transfer(void* buffer, size_t frameCount,
+                                             size_t* actualFrameCount, int32_t* latencyMs) {
++    bool deviceChanged = false;
++    {
++        std::lock_guard l(mLock);
++        deviceChanged = mAlsaDeviceId != mCurrAlsaDeviceId;
++    }
++    if (deviceChanged) {
++        // setConnectedDevices() only records the new device; a stream that keeps running
++        // (no standby in between) switches here, on the worker thread where start() runs.
++        RETURN_STATUS_IF_ERROR(start());
++    }
+     if (isStubStreamOnWorker()) {
+         return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
+     }

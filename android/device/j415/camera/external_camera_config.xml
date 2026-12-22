@@ -1,0 +1,16 @@
+<!-- Read by vendor.inquiline.camera-provider only. The ISP delivers every size at 30 fps. -->
+<ExternalCamera>
+    <Provider>
+        <CameraIdOffset>0</CameraIdOffset>
+        <ignore/>
+    </Provider>
+    <Device>
+        <MaxJpegBufferSize bytes="6291456"/>
+        <NumVideoBuffers count="6"/>
+        <NumStillBuffers count="4"/>
+        <FpsList>
+            <Limit width="1920" height="1920" fpsBound="30.0"/>
+        </FpsList>
+        <Orientation degree="0"/>
+    </Device>
+</ExternalCamera>

@@ -1,0 +1,9 @@
+# The MacBook's built-in camera (AOSP's V4L2 camera provider on the asahi apple-isp driver).
+service vendor.camera.provider-inquiline /vendor/bin/hw/vendor.inquiline.camera-provider
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    class hal
+    user cameraserver
+    group audio camera input drmrpc
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance

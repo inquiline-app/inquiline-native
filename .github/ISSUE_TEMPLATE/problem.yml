@@ -1,0 +1,40 @@
+name: Report a problem
+description: Something doesn't work in the app or in Android
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Please leave out passwords, serial numbers, account names and personal photos.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it happen?
+      options:
+        - Installing, in the Mac app
+        - Startup Options or Recovery
+        - Android doesn't start
+        - In Android
+        - Updating or removing Android
+        - macOS, after installing
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens?
+      description: What did you do, what did you expect, and what happened instead? For a text screen in Recovery, a photo helps.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Inquiline Native version
+      description: It's at the bottom of the app's window.
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Air 15-inch M2, macOS 26.2
+    validations:
+      required: true

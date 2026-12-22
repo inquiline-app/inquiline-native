@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Default device name on a fresh install (Settings, Bluetooth, network). The model identity
+     (ro.product.*, fingerprint) stays Google's, so Play certification is unchanged. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.inquiline.overlay.settingsprovider">
+    <overlay android:targetPackage="com.android.providers.settings"
+             android:isStatic="true" android:priority="10" />
+    <application android:hasCode="false" />
+</manifest>

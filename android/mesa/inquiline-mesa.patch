@@ -1,0 +1,1663 @@
+diff -ruN a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
+--- a/src/asahi/lib/agx_device.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/lib/agx_device.c	2026-12-17 13:08:25.728415726 +0300
+@@ -759,8 +759,14 @@
+    int ret =
+       asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
+    if (ret) {
++      /* Queue IDs start at 1, so 0 reports the failure; errno says why
++       * (EPERM: high priority without CAP_SYS_NICE). */
++      int err = errno;
+       fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\n");
+-      assert(0);
++      if (dev->debug & AGX_DBG_1QUEUE)
++         simple_mtx_unlock(&dev->vma_lock);
++      errno = err;
++      return 0;
+    }
+ 
+    if (dev->debug & AGX_DBG_1QUEUE) {
+diff -ruN a/src/asahi/vulkan/hk_android.c b/src/asahi/vulkan/hk_android.c
+--- a/src/asahi/vulkan/hk_android.c	1970-01-01 02:00:00.000000000 +0200
++++ b/src/asahi/vulkan/hk_android.c	2026-12-17 13:08:25.727765193 +0300
+@@ -0,0 +1,348 @@
++/*
++ * Android buffer support for Honeykrisp: VK_ANDROID_native_buffer (swapchain
++ * images from gralloc) and VK_ANDROID_external_memory_android_hardware_buffer.
++ * Follows panvk_android.c and uses the common vk_android helpers.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "hk_android.h"
++
++#include "hk_device.h"
++#include "hk_device_memory.h"
++#include "hk_entrypoints.h"
++#include "hk_image.h"
++
++#include "util/os_file.h"
++#include "vndk/hardware_buffer.h"
++#include "vulkan/vk_android_native_buffer.h"
++
++#include "vk_alloc.h"
++#include "vk_android.h"
++#include "vk_device_memory.h"
++#include "vk_util.h"
++
++#include <errno.h>
++#include <unistd.h>
++
++#define HK_ANDROID_MAX_PLANES 3
++
++/* Implemented in hk_image.c */
++VkResult hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
++                              const VkImageCreateInfo *pCreateInfo);
++
++bool
++hk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
++{
++   vk_foreach_struct_const(ext, pCreateInfo->pNext) {
++      switch ((uint32_t)ext->sType) {
++      case VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID:
++         return true;
++      case VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR: {
++         const VkImageSwapchainCreateInfoKHR *swapchain_info = (void *)ext;
++         if (swapchain_info->swapchain != VK_NULL_HANDLE)
++            return true;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: {
++         const VkExternalMemoryImageCreateInfo *external_info = (void *)ext;
++         if (external_info->handleTypes &
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)
++            return true;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return false;
++}
++
++static uint32_t
++hk_android_get_fd_mem_type_bits(VkDevice dev_handle, int dma_buf_fd)
++{
++   VkMemoryFdPropertiesKHR fd_props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
++   };
++   VkResult result = hk_GetMemoryFdPropertiesKHR(
++      dev_handle, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf_fd,
++      &fd_props);
++   return result == VK_SUCCESS ? fd_props.memoryTypeBits : 0;
++}
++
++/* Lay the image out exactly as gralloc allocated the native buffer. */
++static VkResult
++hk_android_anb_layout(struct hk_device *dev, const VkImageCreateInfo *info,
++                      struct hk_image *img)
++{
++   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
++   VkSubresourceLayout layouts[HK_ANDROID_MAX_PLANES];
++   assert(vk_find_struct_const(info->pNext, NATIVE_BUFFER_ANDROID));
++   VkResult result =
++      vk_android_get_anb_layout(info, &mod_info, layouts, HK_ANDROID_MAX_PLANES);
++   if (result != VK_SUCCESS)
++      return result;
++
++   mod_info.pNext = info->pNext;
++   const VkExternalMemoryImageCreateInfo external_info = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = &mod_info,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   VkImageCreateInfo local = *info;
++   local.pNext = &external_info;
++   local.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   return hk_image_init_layout(dev, img, &local);
++}
++
++VkResult
++hk_android_create_gralloc_image(VkDevice device,
++                                const VkImageCreateInfo *pCreateInfo,
++                                const VkAllocationCallbacks *pAllocator,
++                                VkImage *pImage)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   VkResult result;
++
++   struct hk_image *img = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*img),
++                                     8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!img)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   vk_image_init(&dev->vk, &img->vk, pCreateInfo);
++
++   if (!vk_image_is_android_native_buffer(&img->vk)) {
++      /* AHB or swapchain alias: the layout is known only once memory is
++       * imported or bound.
++       */
++      result = vk_android_init_deferred_image(&dev->vk, &img->vk, pCreateInfo,
++                                              pAllocator);
++      if (result != VK_SUCCESS)
++         goto fail;
++
++      *pImage = hk_image_to_handle(img);
++      return VK_SUCCESS;
++   }
++
++   VkImageCreateInfo create_info = *pCreateInfo;
++   create_info.tiling = img->vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++
++   result = hk_android_anb_layout(dev, &create_info, img);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   VkImage img_handle = hk_image_to_handle(img);
++   result = vk_android_import_anb(&dev->vk, &create_info, pAllocator, &img->vk);
++   if (result != VK_SUCCESS) {
++      hk_DestroyImage(device, img_handle, pAllocator);
++      return vk_error(dev, result);
++   }
++
++   *pImage = img_handle;
++   return VK_SUCCESS;
++
++fail:
++   vk_image_finish(&img->vk);
++   vk_free2(&dev->vk.alloc, pAllocator, img->vk.android_deferred_create_info);
++   vk_free2(&dev->vk.alloc, pAllocator, img);
++   return vk_error(dev, result);
++}
++
++VkResult
++hk_android_get_wsi_memory(struct hk_device *dev,
++                          const VkBindImageMemoryInfo *bind_info,
++                          VkDeviceMemory *out_mem_handle)
++{
++   VK_FROM_HANDLE(hk_image, img, bind_info->image);
++   VkImageCreateInfo *create_info = img->vk.android_deferred_create_info;
++   VkResult result;
++
++   assert(create_info);
++
++   const VkNativeBufferANDROID *anb =
++      vk_find_struct_const(bind_info->pNext, NATIVE_BUFFER_ANDROID);
++   if (!anb)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* Put the ANB in the deferred chain so the common layout helper finds it. */
++   VkNativeBufferANDROID local_anb = *anb;
++   local_anb.pNext = create_info->pNext;
++   VkImageCreateInfo local_create = *create_info;
++   local_create.pNext = &local_anb;
++
++   result = hk_android_anb_layout(dev, &local_create, img);
++   if (result != VK_SUCCESS)
++      return result;
++
++   result =
++      vk_android_import_anb_memory(&dev->vk, &img->vk, anb, &dev->vk.alloc);
++   if (result != VK_SUCCESS)
++      return result;
++
++   *out_mem_handle = img->vk.anb_memory;
++   return VK_SUCCESS;
++}
++
++static VkResult
++hk_android_ahb_image_init(struct hk_device *dev, struct AHardwareBuffer *ahb,
++                          struct hk_image *img)
++{
++   VkImageCreateInfo *create_info = img->vk.android_deferred_create_info;
++   assert(create_info);
++
++   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
++   VkSubresourceLayout layouts[HK_ANDROID_MAX_PLANES];
++   VkResult result =
++      vk_android_get_ahb_layout(ahb, &mod_info, layouts, HK_ANDROID_MAX_PLANES);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* Stack copies: only used while the layout is computed. */
++   mod_info.pNext = create_info->pNext;
++   const VkExternalMemoryImageCreateInfo external_info = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = &mod_info,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   VkImageCreateInfo local = *create_info;
++   local.pNext = &external_info;
++   return hk_image_init_layout(dev, img, &local);
++}
++
++static VkResult
++hk_android_import_ahb_memory(VkDevice device,
++                             const VkMemoryAllocateInfo *pAllocateInfo,
++                             struct AHardwareBuffer *ahb,
++                             const VkAllocationCallbacks *pAllocator,
++                             VkDeviceMemory *pMemory)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(ahb);
++   if (!handle || handle->numFds < 1)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   int dma_buf_fd = handle->data[0];
++   VkResult result = VK_SUCCESS;
++
++   VkImage img_handle = VK_NULL_HANDLE;
++   VkBuffer buf_handle = VK_NULL_HANDLE;
++   VkMemoryRequirements mem_reqs;
++
++   const VkMemoryDedicatedAllocateInfo *dedicated_info = vk_find_struct_const(
++      pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
++   if (dedicated_info && dedicated_info->image != VK_NULL_HANDLE) {
++      img_handle = dedicated_info->image;
++      VK_FROM_HANDLE(hk_image, img, img_handle);
++      result = hk_android_ahb_image_init(dev, ahb, img);
++      if (result == VK_SUCCESS) {
++         dev->vk.dispatch_table.GetImageMemoryRequirements(device, img_handle,
++                                                        &mem_reqs);
++         mem_reqs.memoryTypeBits &=
++            hk_android_get_fd_mem_type_bits(device, dma_buf_fd);
++         if (!mem_reqs.memoryTypeBits)
++            result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
++   } else if (dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
++      buf_handle = dedicated_info->buffer;
++      dev->vk.dispatch_table.GetBufferMemoryRequirements(device, buf_handle,
++                                                         &mem_reqs);
++      mem_reqs.memoryTypeBits &=
++         hk_android_get_fd_mem_type_bits(device, dma_buf_fd);
++      if (!mem_reqs.memoryTypeBits)
++         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (result == VK_SUCCESS && pAllocateInfo->allocationSize > mem_reqs.size) {
++         /* Map the whole AHB; drop the dedicated buffer to obey the spec. */
++         mem_reqs.size = pAllocateInfo->allocationSize;
++         buf_handle = VK_NULL_HANDLE;
++      }
++   } else {
++      mem_reqs.size = pAllocateInfo->allocationSize;
++      mem_reqs.memoryTypeBits =
++         hk_android_get_fd_mem_type_bits(device, dma_buf_fd);
++      if (!mem_reqs.memoryTypeBits)
++         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   if (result != VK_SUCCESS)
++      return result;
++
++   uint32_t mem_type_index = pAllocateInfo->memoryTypeIndex;
++   if (!((1u << mem_type_index) & mem_reqs.memoryTypeBits))
++      mem_type_index = ffs(mem_reqs.memoryTypeBits) - 1;
++
++   int dup_fd = os_dupfd_cloexec(dma_buf_fd);
++   if (dup_fd < 0)
++      return (errno == EMFILE) ? VK_ERROR_TOO_MANY_OBJECTS
++                               : VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   const VkMemoryDedicatedAllocateInfo local_dedicated_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .image = img_handle,
++      .buffer = buf_handle,
++   };
++   const VkImportMemoryFdInfoKHR fd_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .pNext = &local_dedicated_info,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      .fd = dup_fd,
++   };
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &fd_info,
++      .allocationSize = mem_reqs.size,
++      .memoryTypeIndex = mem_type_index,
++   };
++   result = hk_AllocateMemory(device, &alloc_info, pAllocator, pMemory);
++   if (result != VK_SUCCESS)
++      close(dup_fd);
++
++   return result;
++}
++
++bool
++hk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo)
++{
++   vk_foreach_struct_const(ext, pAllocateInfo->pNext) {
++      switch (ext->sType) {
++      case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
++         return true;
++      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
++         return ((const VkExportMemoryAllocateInfo *)ext)->handleTypes ==
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++      default:
++         break;
++      }
++   }
++   return false;
++}
++
++VkResult
++hk_android_allocate_ahb_memory(VkDevice device,
++                               const VkMemoryAllocateInfo *pAllocateInfo,
++                               const VkAllocationCallbacks *pAllocator,
++                               VkDeviceMemory *pMemory)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   struct AHardwareBuffer *ahb;
++
++   const VkImportAndroidHardwareBufferInfoANDROID *ahb_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
++   if (ahb_info) {
++      ahb = ahb_info->buffer;
++      AHardwareBuffer_acquire(ahb);
++   } else {
++      ahb = vk_alloc_ahardware_buffer(pAllocateInfo);
++      if (!ahb)
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   VkResult result = hk_android_import_ahb_memory(device, pAllocateInfo, ahb,
++                                                  pAllocator, pMemory);
++   if (result != VK_SUCCESS) {
++      AHardwareBuffer_release(ahb);
++      return vk_error(dev, result);
++   }
++
++   VK_FROM_HANDLE(vk_device_memory, mem, *pMemory);
++   assert(!mem->ahardware_buffer);
++   mem->ahardware_buffer = ahb;
++   return VK_SUCCESS;
++}
+diff -ruN a/src/asahi/vulkan/hk_android.h b/src/asahi/vulkan/hk_android.h
+--- a/src/asahi/vulkan/hk_android.h	1970-01-01 02:00:00.000000000 +0200
++++ b/src/asahi/vulkan/hk_android.h	2026-12-17 13:08:25.727961092 +0300
+@@ -0,0 +1,46 @@
++/*
++ * Android buffer support for Honeykrisp, after panvk_android.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef HK_ANDROID_H
++#define HK_ANDROID_H
++
++#include <stdbool.h>
++#include "vulkan/vulkan_core.h"
++
++struct hk_device;
++struct hk_image;
++
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++
++bool hk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo);
++VkResult hk_android_create_gralloc_image(VkDevice device,
++                                         const VkImageCreateInfo *pCreateInfo,
++                                         const VkAllocationCallbacks *pAllocator,
++                                         VkImage *pImage);
++VkResult hk_android_get_wsi_memory(struct hk_device *dev,
++                                   const VkBindImageMemoryInfo *bind_info,
++                                   VkDeviceMemory *out_mem_handle);
++bool hk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo);
++VkResult hk_android_allocate_ahb_memory(VkDevice device,
++                                        const VkMemoryAllocateInfo *pAllocateInfo,
++                                        const VkAllocationCallbacks *pAllocator,
++                                        VkDeviceMemory *pMemory);
++
++#else
++
++static inline bool
++hk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
++{
++   return false;
++}
++
++static inline bool
++hk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo)
++{
++   return false;
++}
++
++#endif
++
++#endif
+diff -ruN a/src/asahi/vulkan/hk_buffer.c b/src/asahi/vulkan/hk_buffer.c
+--- a/src/asahi/vulkan/hk_buffer.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/hk_buffer.c	2026-12-17 13:08:25.725984249 +0300
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "hk_buffer.h"
++#include "vk_android.h"
+ 
+ #include "agx_bo.h"
+ #include "agx_device.h"
+@@ -230,6 +231,12 @@
+       goto unsupported;
+ 
+    switch (pExternalBufferInfo->handleType) {
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
++      vk_android_get_ahb_buffer_properties(physicalDevice, pExternalBufferInfo,
++                                           pExternalBufferProperties);
++      return;
++#endif
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+       pExternalBufferProperties->externalMemoryProperties =
+diff -ruN a/src/asahi/vulkan/hk_device_memory.c b/src/asahi/vulkan/hk_device_memory.c
+--- a/src/asahi/vulkan/hk_device_memory.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/hk_device_memory.c	2026-12-17 13:08:25.726320688 +0300
+@@ -9,6 +9,7 @@
+ #include "hk_device.h"
+ #include "hk_entrypoints.h"
+ #include "hk_image.h"
++#include "hk_android.h"
+ #include "hk_physical_device.h"
+ 
+ #include "asahi/lib/agx_bo.h"
+@@ -166,6 +167,12 @@
+    struct hk_device_memory *mem;
+    VkResult result = VK_SUCCESS;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   if (hk_android_is_ahb_memory(pAllocateInfo))
++      return hk_android_allocate_ahb_memory(device, pAllocateInfo, pAllocator,
++                                            pMem);
++#endif
++
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+    const VkExportMemoryAllocateInfo *export_info =
+diff -ruN a/src/asahi/vulkan/hk_image.c b/src/asahi/vulkan/hk_image.c
+--- a/src/asahi/vulkan/hk_image.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/hk_image.c	2026-12-17 13:08:25.732879671 +0300
+@@ -22,6 +22,20 @@
+ #include "hk_physical_device.h"
+ 
+ #include "vk_format.h"
++#include "vk_android.h"
++#include "hk_android.h"
++
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++static const VkExternalMemoryProperties hk_ahb_mem_props = {
++   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
++                             VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++   .exportFromImportedHandleTypes =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++   .compatibleHandleTypes =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++};
++#endif
+ 
+ /* Minimum alignment encodable for our descriptors. The hardware texture/PBE
+  * descriptors require 16-byte alignment. Our software PBE atomic descriptor
+@@ -526,6 +540,17 @@
+          ext_mem_props = &hk_dma_buf_mem_props;
+          break;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID: {
++         VkResult ahb_result = vk_android_get_ahb_image_properties(
++            physicalDevice, pImageFormatInfo, pImageFormatProperties);
++         if (ahb_result != VK_SUCCESS)
++            return ahb_result;
++         ext_mem_props = &hk_ahb_mem_props;
++         break;
++      }
++#endif
++
+       default:
+          /* From the Vulkan 1.3.256 spec:
+           *
+@@ -794,11 +819,23 @@
+       return DRM_FORMAT_MOD_INVALID;
+ }
+ 
++VkResult hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
++                              const VkImageCreateInfo *pCreateInfo);
++
+ static VkResult
+ hk_image_init(struct hk_device *dev, struct hk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+ {
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
++   return hk_image_init_layout(dev, image, pCreateInfo);
++}
++
++/* Everything after vk_image_init. Android images whose layout comes from a
++ * gralloc buffer run this once that buffer is known. */
++VkResult
++hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
++                     const VkImageCreateInfo *pCreateInfo)
++{
+ 
+    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+@@ -879,6 +916,11 @@
+           image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR)
+          linear_stride_B = mod_explicit_info->pPlaneLayouts[plane].rowPitch;
+ 
++      image->explicit_offsets = mod_explicit_info && !image->disjoint &&
++                                image->plane_count > 1;
++      image->explicit_offset_B[plane] =
++         image->explicit_offsets ? mod_explicit_info->pPlaneLayouts[plane].offset : 0;
++
+       bool compressed =
+          hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
+ 
+@@ -984,6 +1026,12 @@
+    struct hk_image *image;
+    VkResult result;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   if (hk_android_is_gralloc_image(pCreateInfo))
++      return hk_android_create_gralloc_image(_device, pCreateInfo, pAllocator,
++                                             pImage);
++#endif
++
+    if (wsi_common_is_swapchain_image(pCreateInfo))
+       return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
+                                                pImage);
+@@ -1024,6 +1072,12 @@
+    if (!image)
+       return;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   if (image->vk.anb_memory)
++      dev->vk.dispatch_table.FreeMemory(device, image->vk.anb_memory, pAllocator);
++   vk_free2(&dev->vk.alloc, pAllocator, image->vk.android_deferred_create_info);
++#endif
++
+    hk_image_finish(dev, image, pAllocator);
+    vk_free2(&dev->vk.alloc, pAllocator, image);
+ }
+@@ -1078,8 +1132,11 @@
+       switch (ext->sType) {
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+          VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+-         dedicated->prefersDedicatedAllocation = false;
+-         dedicated->requiresDedicatedAllocation = false;
++         /* Android hardware buffers are imported per image. */
++         dedicated->requiresDedicatedAllocation =
++            vk_image_is_android_hardware_buffer(&image->vk);
++         dedicated->prefersDedicatedAllocation =
++            dedicated->requiresDedicatedAllocation;
+          break;
+       }
+       default:
+@@ -1360,14 +1417,36 @@
+       }
+ #endif
+ 
+-      assert(mem);
+       uint64_t offset_B = pBindInfos[i].memoryOffset;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      if (!mem) {
++         /* Swapchain image alias: memory comes from the gralloc buffer. */
++         VkDeviceMemory mem_handle;
++         VkResult result =
++            hk_android_get_wsi_memory(dev, &pBindInfos[i], &mem_handle);
++         if (result != VK_SUCCESS)
++            return result;
++         mem = hk_device_memory_from_handle(mem_handle);
++         offset_B = 0;
++      }
++#endif
++
++      assert(mem);
+       if (image->disjoint) {
+          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(
+             pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
+          uint8_t plane =
+             hk_image_aspects_to_plane(image, plane_info->planeAspect);
+          hk_image_plane_bind(dev, &image->planes[plane], mem, &offset_B);
++      } else if (image->explicit_offsets) {
++         /* The planes sit where the explicit layout says, not back to back. */
++         for (unsigned plane = 0; plane < image->plane_count; plane++) {
++            uint64_t plane_offset_B = offset_B + image->explicit_offset_B[plane];
++            struct hk_image_plane *p = &image->planes[plane];
++            p->addr = mem->bo->va->addr + plane_offset_B;
++            p->map = agx_bo_map(mem->bo) + plane_offset_B;
++            p->rem = mem->bo->size - plane_offset_B;
++         }
+       } else {
+          for (unsigned plane = 0; plane < image->plane_count; plane++) {
+             hk_image_plane_bind(dev, &image->planes[plane], mem, &offset_B);
+diff -ruN a/src/asahi/vulkan/hk_image.h b/src/asahi/vulkan/hk_image.h
+--- a/src/asahi/vulkan/hk_image.h	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/hk_image.h	2026-12-17 13:08:25.732678078 +0300
+@@ -75,6 +75,11 @@
+ 
+    uint8_t plane_count;
+    struct hk_image_plane planes[3];
++
++   /** Plane offsets from VkImageDrmFormatModifierExplicitCreateInfoEXT,
++    * relative to the bound memory offset (non-disjoint images only). */
++   bool explicit_offsets;
++   uint64_t explicit_offset_B[3];
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+diff -ruN a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+--- a/src/asahi/vulkan/hk_physical_device.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/hk_physical_device.c	2026-12-17 13:08:25.732162290 +0300
+@@ -26,6 +26,7 @@
+ #include "vulkan/wsi/wsi_common.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_physical_device.h"
++#include "vk_android.h"
+ #include "vk_shader_module.h"
+ 
+ #include <fcntl.h>
+@@ -33,6 +34,9 @@
+ #include <xf86drm.h>
+ #include <sys/stat.h>
+ #include <sys/sysmacros.h>
++#include <linux/capability.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+ static uint32_t
+ hk_get_vk_version()
+@@ -49,7 +53,15 @@
+ hk_get_device_extensions(const struct hk_instance *instance,
+                          struct vk_device_extension_table *ext)
+ {
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   /* Android buffers are described through gralloc. */
++   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
++#endif
+    *ext = (struct vk_device_extension_table){
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      .ANDROID_external_memory_android_hardware_buffer = has_gralloc,
++      .ANDROID_native_buffer = has_gralloc,
++#endif
+       .KHR_8bit_storage = true,
+       .KHR_16bit_storage = true,
+       .KHR_bind_memory2 = true,
+@@ -1329,7 +1341,9 @@
+       .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                      VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
+ 
+-      .queue_count = 1,
++      /* Android's UI renderer (HWUI) needs two queues in the graphics
++       * family. Each queue has its own kernel command queue. */
++      .queue_count = 4,
+    };
+    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
+ 
+@@ -1472,6 +1486,17 @@
+    VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR,
+ };
+ 
++/* The kernel grants high and realtime priority only with CAP_SYS_NICE. */
++static bool
++hk_can_raise_priority(void)
++{
++   struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
++   struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] = {0};
++   if (syscall(SYS_capget, &hdr, data))
++      return false;
++   return data[CAP_TO_INDEX(CAP_SYS_NICE)].effective & CAP_TO_MASK(CAP_SYS_NICE);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ hk_GetPhysicalDeviceQueueFamilyProperties2(
+    VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
+@@ -1497,7 +1522,9 @@
+          if (prio) {
+             STATIC_ASSERT(ARRAY_SIZE(hk_global_queue_priorities) <=
+                           VK_MAX_GLOBAL_PRIORITY_SIZE_KHR);
+-            prio->priorityCount = ARRAY_SIZE(hk_global_queue_priorities);
++            prio->priorityCount = hk_can_raise_priority()
++                                     ? ARRAY_SIZE(hk_global_queue_priorities)
++                                     : 2; /* LOW, MEDIUM */
+             memcpy(&prio->priorities, hk_global_queue_priorities,
+                    sizeof(hk_global_queue_priorities));
+          }
+diff -ruN a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+--- a/src/asahi/vulkan/hk_queue.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/hk_queue.c	2026-12-17 13:08:25.725313706 +0300
+@@ -956,13 +956,8 @@
+       priority_info ? priority_info->globalPriority
+                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+ 
+-   /* TODO: Lift when kernel side is ready and we can handle failures in
+-    * create_command_queue.
+-    */
++   /* High and realtime priority need CAP_SYS_NICE; the kernel checks it. */
+    enum drm_asahi_priority drm_priority = translate_priority(priority);
+-   if (drm_priority >= DRM_ASAHI_PRIORITY_HIGH) {
+-      return VK_ERROR_NOT_PERMITTED_EXT;
+-   }
+ 
+    result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
+    if (result != VK_SUCCESS)
+@@ -971,6 +966,13 @@
+    queue->vk.driver_submit = hk_queue_submit;
+ 
+    queue->drm.id = agx_create_command_queue(&dev->dev, drm_priority);
++   if (queue->drm.id == 0) {
++      VkResult err = errno == EPERM ? VK_ERROR_NOT_PERMITTED_KHR
++                                    : VK_ERROR_INITIALIZATION_FAILED;
++      vk_queue_finish(&queue->vk);
++      vk_free(&dev->vk.alloc, queue);
++      return vk_errorf(dev, err, "Creating the kernel queue failed: %m");
++   }
+    queue->drm.virt_ring_idx = drm_priority + 1;
+ 
+    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
+diff -ruN a/src/asahi/vulkan/meson.build b/src/asahi/vulkan/meson.build
+--- a/src/asahi/vulkan/meson.build	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/meson.build	2026-12-17 13:08:25.727405584 +0300
+@@ -48,6 +48,10 @@
+   'hk_wsi.h'
+ )
+ 
++if with_platform_android
++  hk_files += files('hk_android.c', 'hk_android.h')
++endif
++
+ hk_drirc = custom_target(
+   'hk_drirc',
+   input  : [files('hk_drirc_gen.py'), drirc_gen, '00-hk-defaults.conf'],
+diff -ruN a/src/util/u_gralloc/meson.build b/src/util/u_gralloc/meson.build
+--- a/src/util/u_gralloc/meson.build	2026-10-01 17:39:53.000000000 +0300
++++ b/src/util/u_gralloc/meson.build	2026-12-15 17:31:07.488897596 +0300
+@@ -15,6 +15,7 @@
+   'u_gralloc_cros_api.c',
+   'u_gralloc_libdrm.c',
+   'u_gralloc_qcom.c',
++  'u_gralloc_vm_mapper5.cpp',
+ )
+ 
+ if dep_android_ui.found()
+diff -ruN a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+--- a/src/util/u_gralloc/u_gralloc_fallback.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/util/u_gralloc/u_gralloc_fallback.c	2026-12-17 13:08:25.731344586 +0300
+@@ -102,6 +102,8 @@
+                                  struct u_gralloc_buffer_handle *hnd,
+                                  struct u_gralloc_buffer_basic_info *out)
+ {
++   if (u_gralloc_vm_mapper5_info(hnd, out) == 0)
++      return 0;
+    int num_planes = 0;
+    int drm_fourcc = 0;
+    int stride = 0;
+@@ -159,6 +161,23 @@
+    return 0;
+ }
+ 
++/* Video color space from the buffer's dataspace; BT.601 narrow if unknown. */
++static int
++fallback_gralloc_get_color_info(struct u_gralloc *gralloc,
++                                struct u_gralloc_buffer_handle *hnd,
++                                struct u_gralloc_buffer_color_info *out)
++{
++   if (u_gralloc_vm_mapper5_color_info(hnd, out) == 0)
++      return 0;
++   *out = (struct u_gralloc_buffer_color_info){
++      .yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC601,
++      .sample_range = __DRI_YUV_NARROW_RANGE,
++      .horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5,
++      .vertical_siting = __DRI_YUV_CHROMA_SITING_0_5,
++   };
++   return 0;
++}
++
+ static int
+ destroy(struct u_gralloc *gralloc)
+ {
+@@ -190,6 +209,7 @@
+    }
+ 
+    gr->base.ops.get_buffer_basic_info = fallback_gralloc_get_buffer_info;
++   gr->base.ops.get_buffer_color_info = fallback_gralloc_get_color_info;
+    gr->base.ops.destroy = destroy;
+ 
+    mesa_logi("Using fallback gralloc implementation");
+diff -ruN a/src/util/u_gralloc/u_gralloc_internal.h b/src/util/u_gralloc/u_gralloc_internal.h
+--- a/src/util/u_gralloc/u_gralloc_internal.h	2026-10-01 17:39:53.000000000 +0300
++++ b/src/util/u_gralloc/u_gralloc_internal.h	2026-12-17 13:08:25.731105909 +0300
+@@ -38,6 +38,10 @@
+ extern struct u_gralloc *u_gralloc_qcom_create(void);
+ extern struct u_gralloc *u_gralloc_libdrm_create(void);
+ extern struct u_gralloc *u_gralloc_fallback_create(void);
++int u_gralloc_vm_mapper5_info(struct u_gralloc_buffer_handle *hnd,
++                            struct u_gralloc_buffer_basic_info *out);
++int u_gralloc_vm_mapper5_color_info(struct u_gralloc_buffer_handle *hnd,
++                                  struct u_gralloc_buffer_color_info *out);
+ 
+ /* Helpers for legacy grallocs */
+ struct android_ycbcr;
+diff -ruN a/src/util/u_gralloc/u_gralloc_vm_mapper5.cpp b/src/util/u_gralloc/u_gralloc_vm_mapper5.cpp
+--- a/src/util/u_gralloc/u_gralloc_vm_mapper5.cpp	1970-01-01 02:00:00.000000000 +0200
++++ b/src/util/u_gralloc/u_gralloc_vm_mapper5.cpp	2026-12-17 13:08:25.730788536 +0300
+@@ -0,0 +1,132 @@
++/*
++ * Read gralloc buffer metadata through the stable C IMapper 5 interface
++ * (AIMapper_loadIMapper), which needs no libui and so works in the NDK build.
++ * The metadata decoding follows AOSP libs/ui/Gralloc4.cpp (encodePlaneLayouts,
++ * encodeDataspace); the mapping to u_gralloc follows u_gralloc_imapper5_api.cpp.
++ *
++ * Planes are reported in the DRM fourcc's order (e.g. YVU420: Y, Cr, Cb);
++ * vk_android.c reorders them for Vulkan.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <climits>
++#include <dlfcn.h>
++#include "vm_imapper5.h"
++#include "u_gralloc_internal.h"
++#include "util/log.h"
++#include "drm-uapi/drm_fourcc.h"
++
++/* android.hardware.graphics.common.StandardMetadataType */
++enum {
++   MD_PIXEL_FORMAT_FOURCC = 7,
++   MD_PIXEL_FORMAT_MODIFIER = 8,
++   MD_PLANE_LAYOUTS = 15,
++   MD_DATASPACE = 17,
++};
++
++struct Reader {
++   unsigned char data[4096]; size_t size=0, pos=0;
++   bool bytes(void *dst,size_t n) {
++      if(n>size-pos)return false;
++      if(dst)memcpy(dst,data+pos,n);
++      pos+=n;return true;
++   }
++   bool integer(uint64_t &x){return bytes(&x,8);}
++   bool int32(int32_t &x){return bytes(&x,4);}
++   bool string_skip(){uint64_t n;return integer(n)&&n<=size-pos&&bytes(nullptr,n);}
++   bool done() const {return pos==size;}
++};
++
++static AIMapper *mapper() {
++   static AIMapper *m=[](){
++      void *lib=dlopen("/vendor/lib64/hw/mapper.minigbm.so",RTLD_NOW|RTLD_LOCAL);
++      if(!lib){mesa_loge("VM mapper5 dlopen: %s",dlerror());return (AIMapper*)nullptr;}
++      auto load=(AIMapper_Error(*)(AIMapper**))dlsym(lib,"AIMapper_loadIMapper");
++      AIMapper *out=nullptr;
++      if(!load||load(&out)!=AIMAPPER_ERROR_NONE||!out||out->version<AIMAPPER_VERSION_5){dlclose(lib);return (AIMapper*)nullptr;}
++      mesa_logi("VM mapper5 loaded version %u",out->version);
++      return out; // Module must live as long as its function table.
++   }();
++   return m;
++}
++
++static bool metadata(AIMapper *m,buffer_handle_t h,int64_t key,Reader &r) {
++   int32_t n=m->v5.getStandardMetadata(h,key,r.data,sizeof(r.data));
++   if(n<=0||(size_t)n>sizeof(r.data)){mesa_loge("VM mapper5 metadata key %lld size/error %d",(long long)key,n);return false;}
++   r.size=n;r.pos=0;
++   const char name[]="android.hardware.graphics.common.StandardMetadataType";
++   uint64_t len,type;
++   if(!r.integer(len)||len!=sizeof(name)-1||len>r.size-r.pos||memcmp(r.data+r.pos,name,len)){mesa_loge("VM mapper5 metadata key %lld size %d unexpected prefix %llu",(long long)key,n,(unsigned long long)len);return false;}
++   return r.bytes(nullptr,len)&&r.integer(type)&&type==(uint64_t)key;
++}
++
++extern "C" int
++u_gralloc_vm_mapper5_info(struct u_gralloc_buffer_handle *hnd,struct u_gralloc_buffer_basic_info *out) {
++   AIMapper *m=mapper();if(!m||!hnd->handle||hnd->handle->numFds<1)return -1;
++   Reader fourcc,modifier,planes;
++   if(!metadata(m,hnd->handle,MD_PIXEL_FORMAT_FOURCC,fourcc)||!metadata(m,hnd->handle,MD_PIXEL_FORMAT_MODIFIER,modifier)||!metadata(m,hnd->handle,MD_PLANE_LAYOUTS,planes))return -1;
++   struct u_gralloc_buffer_basic_info info={};
++   uint64_t count;
++   if(!fourcc.bytes(&info.drm_fourcc,4)||!fourcc.done()||!modifier.integer(info.modifier)||!modifier.done()||!planes.integer(count)||!count||count>4)return -1;
++   /* One PlaneLayout per plane: components, then offsetInBytes,
++    * sampleIncrementInBits, strideInBytes, widthInSamples, heightInSamples,
++    * totalSizeInBytes, horizontalSubsampling, verticalSubsampling. */
++   uint64_t kind[4]={};   /* PlaneLayoutComponentType bits of each plane */
++   for(uint64_t p=0;p<count;p++){
++      uint64_t components,type,unused;
++      if(!planes.integer(components)||components>16)return -1;
++      for(uint64_t i=0;i<components;i++){
++         if(!planes.string_skip()||!planes.integer(type)||!planes.integer(unused)||!planes.integer(unused))return -1;
++         kind[p]|=type;
++      }
++      uint64_t fields[8];for(auto &v:fields)if(!planes.integer(v))return -1;
++      if(fields[0]>INT_MAX||!fields[2]||fields[2]>INT_MAX)return -1;
++      info.offsets[p]=fields[0];info.strides[p]=fields[2];
++      /* All planes of a gralloc buffer live in its first dma-buf. */
++      info.fds[p]=hnd->handle->data[0];
++   }
++   if(!planes.done())return -1;
++   /* Three-plane YUV: the mapper lists planes in memory order, which need not
++    * be the fourcc's order. Order them by component type, as vk_android.c
++    * and EGL expect. */
++   if(count==3&&(info.drm_fourcc==DRM_FORMAT_YVU420||info.drm_fourcc==DRM_FORMAT_YUV420)){
++      enum{Y=1,CB=2,CR=4};
++      const uint64_t want[3]={Y,info.drm_fourcc==DRM_FORMAT_YVU420?(uint64_t)CR:CB,info.drm_fourcc==DRM_FORMAT_YVU420?(uint64_t)CB:CR};
++      int off[3],str[3];
++      for(int i=0;i<3;i++){
++         int j=0;while(j<3&&kind[j]!=want[i])j++;
++         if(j==3)return -1;
++         off[i]=info.offsets[j];str[i]=info.strides[j];
++      }
++      for(int i=0;i<3;i++){info.offsets[i]=off[i];info.strides[i]=str[i];}
++   }
++   info.num_planes=count;*out=info;
++   return 0;
++}
++
++/* Dataspace bits, android.hardware.graphics.common.Dataspace */
++enum {
++   DS_STANDARD_SHIFT=16, DS_STANDARD_MASK=63<<16,
++   DS_STANDARD_BT709=1<<16, DS_STANDARD_BT2020=6<<16, DS_STANDARD_BT2020_CL=7<<16,
++   DS_RANGE_MASK=7<<27, DS_RANGE_FULL=1<<27,
++};
++
++extern "C" int
++u_gralloc_vm_mapper5_color_info(struct u_gralloc_buffer_handle *hnd,struct u_gralloc_buffer_color_info *out) {
++   AIMapper *m=mapper();if(!m||!hnd->handle)return -1;
++   Reader ds;int32_t dataspace;
++   if(!metadata(m,hnd->handle,MD_DATASPACE,ds)||!ds.int32(dataspace)||!ds.done())return -1;
++   switch(dataspace&DS_STANDARD_MASK){
++   case DS_STANDARD_BT709:out->yuv_color_space=__DRI_YUV_COLOR_SPACE_ITU_REC709;break;
++   case DS_STANDARD_BT2020:case DS_STANDARD_BT2020_CL:out->yuv_color_space=__DRI_YUV_COLOR_SPACE_ITU_REC2020;break;
++   default:out->yuv_color_space=__DRI_YUV_COLOR_SPACE_ITU_REC601;break;
++   }
++   out->sample_range=(dataspace&DS_RANGE_MASK)==DS_RANGE_FULL?__DRI_YUV_FULL_RANGE:__DRI_YUV_NARROW_RANGE;
++   /* minigbm reports no chroma siting; MPEG-style 4:2:0 is centered. */
++   out->horizontal_siting=__DRI_YUV_CHROMA_SITING_0_5;
++   out->vertical_siting=__DRI_YUV_CHROMA_SITING_0_5;
++   return 0;
++}
+diff -ruN a/src/util/u_gralloc/vm_imapper5.h b/src/util/u_gralloc/vm_imapper5.h
+--- a/src/util/u_gralloc/vm_imapper5.h	1970-01-01 02:00:00.000000000 +0200
++++ b/src/util/u_gralloc/vm_imapper5.h	2026-12-15 17:31:07.489040598 +0300
+@@ -0,0 +1,691 @@
++/*
++ * Copyright (C) 2022 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/**
++ *  IMapper Stable-C HAL interface
++ *
++ *  This file represents the sphal interface between libui & the IMapper HAL implementation.
++ *  A vendor implementation of this interface is retrieved by looking up the vendor imapper
++ *  implementation library via the IAllocator AIDL interface.
++ *
++ *  This interface is not intended for general use.
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <sys/cdefs.h>
++
++#include <android/rect.h>
++#include <cutils/native_handle.h>
++
++__BEGIN_DECLS
++
++/**
++ * AIMapper versioning
++ *
++ * IMapper versions 0-1 are pre-treble
++ * IMapper versions 2-4 are HIDL
++ * C-style AIMapper API starts at 5
++ */
++enum AIMapper_Version : uint32_t {
++    AIMAPPER_VERSION_5 = 5,
++};
++
++/**
++ * Possible AIMapper errors
++ * Values are the same as IMapper 4.0's Error type for simplicity
++ */
++enum AIMapper_Error : int32_t {
++    /**
++     * No error.
++     */
++    AIMAPPER_ERROR_NONE = 0,
++    /**
++     * Invalid BufferDescriptor.
++     */
++    AIMAPPER_ERROR_BAD_DESCRIPTOR = 1,
++    /**
++     * Invalid buffer handle.
++     */
++    AIMAPPER_ERROR_BAD_BUFFER = 2,
++    /**
++     * Invalid HardwareBufferDescription.
++     */
++    AIMAPPER_ERROR_BAD_VALUE = 3,
++    /**
++     * Resource unavailable.
++     */
++    AIMAPPER_ERROR_NO_RESOURCES = 5,
++    /**
++     * Permanent failure.
++     */
++    AIMAPPER_ERROR_UNSUPPORTED = 7,
++};
++
++/**
++ * MetadataType represents the different types of buffer metadata that could be
++ * associated with a buffer. It is used by IMapper to help get and set buffer metadata
++ * on the buffer's native handle.
++ *
++ * Standard buffer metadata will have the name field set to
++ * "android.hardware.graphics.common.StandardMetadataType" and will contain values
++ * from StandardMetadataType.aidl.
++ *
++ * Vendor-provided metadata should be prefixed with a "vendor.mycompanyname.*" namespace. It is
++ * recommended that the metadata follows the pattern of StandardMetadaType.aidl. That is, an
++ * aidl-defined enum with @VintfStability on it and the naming then matching that type such
++ * as "vendor.mycompanyname.graphics.common.MetadataType" with the value field then set to the
++ * aidl's enum value.
++ *
++ * Each company should create their own enum & namespace. The name
++ * field prevents values from different companies from colliding.
++ */
++typedef struct AIMapper_MetadataType {
++    const char* _Nonnull name;
++    int64_t value;
++} AIMapper_MetadataType;
++
++typedef struct AIMapper_MetadataTypeDescription {
++    /**
++     * The `name` of the metadataType must be valid for the lifetime of the process
++     */
++    AIMapper_MetadataType metadataType;
++    /**
++     * description should contain a string representation of the MetadataType.
++     *
++     * For example: "MyExampleMetadataType is a 64-bit timestamp in nanoseconds
++     * that indicates when a buffer is decoded. It is set by the media HAL after
++     * a buffer is decoded. It is used by the display HAL for hardware
++     * synchronization".
++     *
++     * This field is required for any non-StandardMetadataTypes. For StandardMetadataTypes this
++     * field may be null. The lifetime of this pointer must be valid for the duration of the
++     * process (that is, a static const char*).
++     */
++    const char* _Nullable description;
++    /**
++     * isGettable represents if the MetadataType can be get.
++     */
++    bool isGettable;
++    /**
++     * isSettable represents if the MetadataType can be set.
++     */
++    bool isSettable;
++
++    /** Reserved for future use; must be zero-initialized currently */
++    uint8_t reserved[32];
++} AIMapper_MetadataTypeDescription;
++
++/**
++ * Callback that is passed to dumpBuffer.
++ *
++ * @param context The caller-provided void* that was passed to dumpBuffer.
++ * @param metadataType The type of the metadata passed to the callback
++ * @param value A pointer to the value of the metadata. The lifetime of this pointer is only
++ *              valid for the duration of the call
++ * @param valueSize The size of the value buffer.
++ */
++typedef void (*AIMapper_DumpBufferCallback)(void* _Null_unspecified context,
++                                            AIMapper_MetadataType metadataType,
++                                            const void* _Nonnull value, size_t valueSize);
++
++/**
++ * Callback that is passed to dumpAllBuffers.
++ *
++ * Indicates that a buffer is about to be dumped. Will be followed by N calls to
++ * AIMapper_DumpBufferCallback for all the metadata for this buffer.
++ *
++ * @param context The caller-provided void* that was passed to dumpAllBuffers.
++ */
++typedef void (*AIMapper_BeginDumpBufferCallback)(void* _Null_unspecified context);
++
++/**
++ * Implementation of AIMAPPER_VERSION_5
++ * All functions must not be null & must provide a valid implementation.
++ */
++typedef struct AIMapperV5 {
++    /**
++     * Imports a raw buffer handle to create an imported buffer handle for use
++     * with the rest of the mapper or with other in-process libraries.
++     *
++     * A buffer handle is considered raw when it is cloned (e.g., with
++     * `native_handle_clone()`) from another buffer handle locally, or when it
++     * is received from another HAL server/client or another process. A raw
++     * buffer handle must not be used to access the underlying graphic
++     * buffer. It must be imported to create an imported handle first.
++     *
++     * This function must at least validate the raw handle before creating the
++     * imported handle. It must also support importing the same raw handle
++     * multiple times to create multiple imported handles. The imported handle
++     * must be considered valid everywhere in the process, including in
++     * another instance of the mapper.
++     *
++     * Because of passthrough HALs, a raw buffer handle received from a HAL
++     * may actually have been imported in the process. importBuffer() must treat
++     * such a handle as if it is raw and must not return `BAD_BUFFER`. The
++     * returned handle is independent from the input handle as usual, and
++     * freeBuffer() must be called on it when it is no longer needed.
++     *
++     * @param handle Raw buffer handle to import.
++     * @param outBufferHandle The resulting imported buffer handle.
++     * @return Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the raw handle is invalid.
++     *     - `NO_RESOURCES` if the raw handle cannot be imported due to
++     *       unavailability of resources.
++     */
++    AIMapper_Error (*_Nonnull importBuffer)(const native_handle_t* _Nonnull handle,
++                                            buffer_handle_t _Nullable* _Nonnull outBufferHandle);
++
++    /**
++     * Frees a buffer handle. Buffer handles returned by importBuffer() must be
++     * freed with this function when no longer needed.
++     *
++     * This function must free up all resources allocated by importBuffer() for
++     * the imported handle. For example, if the imported handle was created
++     * with `native_handle_create()`, this function must call
++     * `native_handle_close()` and `native_handle_delete()`.
++     *
++     * @param buffer Imported buffer handle.
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid.
++     */
++    AIMapper_Error (*_Nonnull freeBuffer)(buffer_handle_t _Nonnull buffer);
++
++    /**
++     * Calculates the transport size of a buffer. An imported buffer handle is a
++     * raw buffer handle with the process-local runtime data appended. This
++     * function, for example, allows a caller to omit the process-local runtime
++     * data at the tail when serializing the imported buffer handle.
++     *
++     * Note that a client might or might not omit the process-local runtime data
++     * when sending an imported buffer handle. The mapper must support both
++     * cases on the receiving end.
++     *
++     * @param buffer Buffer to get the transport size from.
++     * @param outNumFds The number of file descriptors needed for transport.
++     * @param outNumInts The number of integers needed for transport.
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid.
++     */
++    AIMapper_Error (*_Nonnull getTransportSize)(buffer_handle_t _Nonnull buffer,
++                                                uint32_t* _Nonnull outNumFds,
++                                                uint32_t* _Nonnull outNumInts);
++
++    /**
++     * Locks the given buffer for the specified CPU usage.
++     *
++     * Locking the same buffer simultaneously from multiple threads is
++     * permitted, but if any of the threads attempt to lock the buffer for
++     * writing, the behavior is undefined, except that it must not cause
++     * process termination or block the client indefinitely. Leaving the
++     * buffer content in an indeterminate state or returning an error are both
++     * acceptable.
++     *
++     * 1D buffers (width = size in bytes, height = 1, pixel_format = BLOB) must
++     * "lock in place" and behave similar to shared memory. That is, multiple threads or processes
++     * may lock the buffer for reading & writing and the results must follow the device's memory
++     * model.
++     *
++     * The client must not modify the content of the buffer outside of
++     * @p accessRegion, and the device need not guarantee that content outside
++     * of @p accessRegion is valid for reading. The result of reading or writing
++     * outside of @p accessRegion is undefined, except that it must not cause
++     * process termination.
++     *
++     * An accessRegion of all-zeros means the entire buffer. That is, it is
++     * equivalent to '(0,0)-(buffer width, buffer height)'.
++     *
++     * This function can lock both single-planar and multi-planar formats. The caller
++     * should use get() to get information about the buffer they are locking.
++     * get() can be used to get information about the planes, offsets, stride,
++     * etc.
++     *
++     * This function must also work on buffers with
++     * `AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_*` if supported by the device, as well
++     * as with any other formats requested by multimedia codecs when they are
++     * configured with a flexible-YUV-compatible color format.
++     *
++     * On success, @p data must be filled with a pointer to the locked buffer
++     * memory. This address will represent the top-left corner of the entire
++     * buffer, even if @p accessRegion does not begin at the top-left corner.
++     *
++     * The locked buffer must adhere to the format requested at allocation time
++     * in the BufferDescriptorInfo.
++     *
++     * @param buffer Buffer to lock.
++     * @param cpuUsage CPU usage flags to request. See BufferUsage.aidl for possible values.
++     * @param accessRegion Portion of the buffer that the client intends to
++     *     access.
++     * @param acquireFence Handle containing a file descriptor referring to a
++     *     sync fence object, which will be signaled when it is safe for the
++     *     mapper to lock the buffer. @p acquireFence may be an empty fence (-1) if
++     *     it is already safe to lock. Ownership is passed to the callee and it is the
++     *     implementations responsibility to ensure it is closed even when an error
++     *     occurs.
++     * @param outData CPU-accessible pointer to the buffer data.
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid or is incompatible with this
++     *       function.
++     *     - `BAD_VALUE` if @p cpuUsage is 0, contains non-CPU usage flags, or
++     *       is incompatible with the buffer. Also if the @p accessRegion is
++     *       outside the bounds of the buffer or the accessRegion is invalid.
++     *     - `NO_RESOURCES` if the buffer cannot be locked at this time. Note
++     *       that locking may succeed at a later time.
++     * @return data CPU-accessible pointer to the buffer data.
++     */
++    AIMapper_Error (*_Nonnull lock)(buffer_handle_t _Nonnull buffer, uint64_t cpuUsage,
++                                    ARect accessRegion, int acquireFence,
++                                    void* _Nullable* _Nonnull outData);
++
++    /**
++     * Unlocks a buffer to indicate all CPU accesses to the buffer have
++     * completed.
++     *
++     * @param buffer Buffer to unlock.
++     * @param releaseFence Handle containing a file descriptor referring to a
++     *     sync fence object. The sync fence object will be signaled when the
++     *     mapper has completed any pending work. @p releaseFence may be an
++     *     empty fence (-1).
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid or not locked.
++     */
++    AIMapper_Error (*_Nonnull unlock)(buffer_handle_t _Nonnull buffer, int* _Nonnull releaseFence);
++
++    /**
++     * Flushes the contents of a locked buffer.
++     *
++     * This function flushes the CPUs caches for the range of all the buffer's
++     * planes and metadata. This should behave similarly to unlock() except the
++     * buffer should remain mapped to the CPU.
++     *
++     * The client is still responsible for calling unlock() when it is done
++     * with all CPU accesses to the buffer.
++     *
++     * If non-CPU blocks are simultaneously writing the buffer, the locked
++     * copy should still be flushed but what happens is undefined except that
++     * it should not cause any crashes.
++     *
++     * @param buffer Buffer to flush.
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid or not locked.
++     */
++    AIMapper_Error (*_Nonnull flushLockedBuffer)(buffer_handle_t _Nonnull buffer);
++
++    /**
++     * Rereads the contents of a locked buffer.
++     *
++     * This should fetch the most recent copy of the locked buffer.
++     *
++     * It may reread locked copies of the buffer in other processes.
++     *
++     * The client is still responsible for calling unlock() when it is done
++     * with all CPU accesses to the buffer.
++     *
++     * @param buffer Buffer to reread.
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid or not locked.
++     *     - `NO_RESOURCES` if the buffer cannot be reread at this time. Note
++     *       that rereading may succeed at a later time.
++     */
++    AIMapper_Error (*_Nonnull rereadLockedBuffer)(buffer_handle_t _Nonnull buffer);
++
++    /**
++     * Description for get(...), set(...) and getFromBufferDescriptorInfo(...)
++     *
++     * ------------ Overview -----------------------------------
++     * Gralloc 4 adds support for getting and setting buffer metadata on a buffer.
++     *
++     * To get buffer metadata, the client passes in a buffer handle and a token that
++     * represents the type of buffer metadata they would like to get. IMapper returns
++     * a byte stream that contains the buffer metadata. To set the buffer metadata, the
++     * client passes in a buffer handle and a token that represents the type of buffer
++     * metadata they would like to set and a byte stream that contains the buffer metadata
++     * they are setting.
++     *
++     * Buffer metadata is global for a buffer. When the metadata is set on the buffer
++     * in a process, the updated metadata should be available to all other processes.
++     * Please see "Storing and Propagating Metadata" below for more details.
++     *
++     * The getter and setter functions have been optimized for easy vendor extension.
++     * They do not require a formal extension to add support for getting and setting
++     * vendor defined buffer metadata. See "Buffer Metadata Token" and
++     * "Buffer Metadata Stream" below for more details.
++     *
++     * ------------ Storing and Propagating Metadata -----------
++     * Buffer metadata must be global. Any changes to the metadata must be propagated
++     * to all other processes immediately. Vendors may chose how they would like support
++     * this functionality.
++     *
++     * We recommend supporting this functionality by allocating an extra page of shared
++     * memory and storing it in the buffer's native_handle_t. The buffer metadata can
++     * be stored in the extra page of shared memory. Set operations are automatically
++     * propagated to all other processes.
++     *
++     * ------------ Buffer Metadata Synchronization ------------
++     * There are no explicit buffer metadata synchronization primitives. Many devices
++     * before gralloc 4 already support getting and setting of global buffer metadata
++     * with no explicit synchronization primitives. Adding synchronization primitives
++     * would just add unnecessary complexity.
++     *
++     * The general rule is if a process has permission to write to a buffer, they
++     * have permission to write to the buffer's writable metadata. If a process has permission
++     * to read from a buffer, they have permission to read the buffer's metadata.
++     *
++     * There is one exception to this rule. Fences CANNOT be used to protect a buffer's
++     * metadata. A process should finish writing to a buffer's metadata before
++     * sending the buffer to another process that will read or write to the buffer.
++     * This exception is needed because sometimes userspace needs to read the
++     * buffer's metadata before the buffer's contents are ready.
++     *
++     * As a simple example: an app renders to a buffer and then displays the buffer.
++     * In this example when the app renders to the buffer, both the buffer and its
++     * metadata need to be updated. The app's process queues up its work on the GPU
++     * and gets back an acquire fence. The app's process must update the buffer's
++     * metadata before enqueuing the buffer to SurfaceFlinger. The app process CANNOT
++     * update the buffer's metadata after enqueuing the buffer. When HardwareComposer
++     * receives the buffer, it is immediately safe to read the buffer's metadata
++     * and use it to program the display driver. To read the buffer's contents,
++     * display driver must still wait on the acquire fence.
++     *
++     * ------------ Buffer Metadata Token ----------------------
++     * In order to allow arbitrary vendor defined metadata, the token used to access
++     * metadata is defined defined as a struct that has a string representing
++     * the enum type and an int that represents the enum value. The string protects
++     * different enum values from colliding.
++     *
++     * The token struct (MetadataType) is defined as a C struct since it
++     * is passed into a C function. The standard buffer metadata types are NOT
++     * defined as a C enum but instead as an AIDL enum to allow for broader usage across
++     * other HALs and libraries. By putting the enum in the
++     * stable AIDL (hardware/interfaces/graphics/common/aidl/android/hardware/
++     * graphics/common/StandardMetadataType.aidl), vendors will be able to optionally
++     * choose to support future standard buffer metadata types without upgrading
++     * IMapper versions. For more information see the description of "struct MetadataType".
++     *
++     * ------------ Buffer Metadata Stream ---------------------
++     * The buffer metadata is get and set as a void* buffer. By getting
++     * and setting buffer metadata as a generic buffer, vendors can use the standard
++     * getters and setter functions defined here. Vendors do NOT need to add their own
++     * getters and setter functions for each new type of buffer metadata.
++     *
++     * Converting buffer metadata into a byte stream can be non-trivial. For the standard
++     * buffer metadata types defined in StandardMetadataType.aidl, there are also
++     * support functions that will encode the buffer metadata into a byte stream
++     * and decode the buffer metadata from a byte stream. We STRONGLY recommend using
++     * these support functions. The framework will use them when getting and setting
++     * metadata. The support functions are defined in
++     * frameworks/native/libs/gralloc/types/include/gralloctypes/Gralloc4.h.
++     */
++
++    /**
++     * Gets the buffer metadata for a given MetadataType.
++     *
++     * Buffer metadata can be changed after allocation so clients should avoid "caching"
++     * the buffer metadata. For example, if the video resolution changes and the buffers
++     * are not reallocated, several buffer metadata values may change without warning.
++     * Clients should not expect the values to be constant. They should requery them every
++     * frame. The only exception is buffer metadata that is determined at allocation
++     * time. For StandardMetadataType values, only BUFFER_ID, NAME, WIDTH,
++     * HEIGHT, LAYER_COUNT, PIXEL_FORMAT_REQUESTED and USAGE are safe to cache because
++     * they are determined at allocation time.
++     *
++     * @param buffer Buffer containing desired metadata
++     * @param metadataType MetadataType for the metadata value being queried
++     * @param destBuffer Pointer to a buffer in which to store the result of the get() call; if
++     * null, the computed output size or error must still be returned.
++     * @param destBufferSize How large the destBuffer buffer is. If destBuffer is null this must be
++     * 0.
++     * @return The number of bytes written to `destBuffer` or which would have been written
++     *         if `destBufferSize` was large enough.
++     *         A negative value indicates an error, which may be
++     *         - `BAD_BUFFER` if the raw handle is invalid.
++     *         - `UNSUPPORTED` when metadataType is unknown/unsupported.
++     *            IMapper must support getting all StandardMetadataType.aidl values defined
++     *            at the time the device first launches.
++     */
++    int32_t (*_Nonnull getMetadata)(buffer_handle_t _Nonnull buffer,
++                                    AIMapper_MetadataType metadataType, void* _Nullable destBuffer,
++                                    size_t destBufferSize);
++
++    /**
++     * Gets the buffer metadata for a StandardMetadataType.
++     *
++     * This is equivalent to `getMetadata` when passed an AIMapper_MetadataType with name
++     * set to "android.hardware.graphics.common.StandardMetadataType"
++     *
++     * Buffer metadata can be changed after allocation so clients should avoid "caching"
++     * the buffer metadata. For example, if the video resolution changes and the buffers
++     * are not reallocated, several buffer metadata values may change without warning.
++     * Clients should not expect the values to be constant. They should requery them every
++     * frame. The only exception is buffer metadata that is determined at allocation
++     * time. For StandardMetadataType values, only BUFFER_ID, NAME, WIDTH,
++     * HEIGHT, LAYER_COUNT, PIXEL_FORMAT_REQUESTED and USAGE are safe to cache because
++     * they are determined at allocation time.
++     *
++     * @param buffer Buffer containing desired metadata
++     * @param standardMetadataType StandardMetadataType for the metadata value being queried
++     * @param destBuffer Pointer to a buffer in which to store the result of the get() call; if
++     * null, the computed output size or error must still be returned.
++     * @param destBufferSize How large the destBuffer buffer is. If destBuffer is null this must be
++     * 0.
++     * @return The number of bytes written to `destBuffer` or which would have been written
++     *         if `destBufferSize` was large enough.
++     *         A negative value indicates an error, which may be
++     *         - `BAD_BUFFER` if the raw handle is invalid.
++     *         - `UNSUPPORTED` when metadataType is unknown/unsupported.
++     *            IMapper must support getting all StandardMetadataType.aidl values defined
++     *            at the time the device first launches.
++     */
++    int32_t (*_Nonnull getStandardMetadata)(buffer_handle_t _Nonnull buffer,
++                                            int64_t standardMetadataType,
++                                            void* _Nullable destBuffer, size_t destBufferSize);
++
++    /**
++     * Sets the global value for a given MetadataType.
++     *
++     * Metadata fields are not required to be settable. This function can
++     * return Error::UNSUPPORTED whenever it doesn't support setting a
++     * particular Metadata field.
++     *
++     * The framework will attempt to set the following StandardMetadataType
++     * values: DATASPACE, SMPTE2086, CTA861_3, and BLEND_MODE.
++     * We require everyone to support setting those fields. Framework will also attempt to set
++     * SMPTE2094_40 and SMPTE2094_10 if available, and it is required to support setting those
++     * if it is possible to get them. If a device's Composer implementation supports a field,
++     * it should be supported here. Over time these metadata fields will be moved out of
++     * Composer/BufferQueue/etc. and into the buffer's Metadata fields.
++     *
++     * @param buffer Buffer receiving desired metadata
++     * @param metadataType MetadataType for the metadata value being set
++     * @param metadata Pointer to a buffer of bytes representing the value associated with
++     * @param metadataSize The size of the metadata buffer
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the raw handle is invalid.
++     *     - `BAD_VALUE` when the field is constant and can never be set (such as
++     *       BUFFER_ID, NAME, WIDTH, HEIGHT, LAYER_COUNT, PIXEL_FORMAT_REQUESTED and
++     *       USAGE)
++     *     - `NO_RESOURCES` if the set cannot be fulfilled due to unavailability of
++     *        resources.
++     *     - `UNSUPPORTED` when metadataType is unknown/unsupported or setting
++     *       it is unsupported. Unsupported should also be returned if the metadata
++     *       is malformed.
++     */
++    AIMapper_Error (*_Nonnull setMetadata)(buffer_handle_t _Nonnull buffer,
++                                           AIMapper_MetadataType metadataType,
++                                           const void* _Nonnull metadata, size_t metadataSize);
++
++    /**
++     * Sets the global value for a given MetadataType.
++     *
++     * This is equivalent to `setMetadata` when passed an AIMapper_MetadataType with name
++     * set to "android.hardware.graphics.common.StandardMetadataType"
++     *
++     * Metadata fields are not required to be settable. This function can
++     * return Error::UNSUPPORTED whenever it doesn't support setting a
++     * particular Metadata field.
++     *
++     * The framework will attempt to set the following StandardMetadataType
++     * values: DATASPACE, SMPTE2086, CTA861_3, and BLEND_MODE.
++     * We require everyone to support setting those fields. Framework will also attempt to set
++     * SMPTE2094_40 and SMPTE2094_10 if available, and it is required to support setting those
++     * if it is possible to get them. If a device's Composer implementation supports a field,
++     * it should be supported here. Over time these metadata fields will be moved out of
++     * Composer/BufferQueue/etc. and into the buffer's Metadata fields.
++     *
++     * @param buffer Buffer receiving desired metadata
++     * @param standardMetadataType StandardMetadataType for the metadata value being set
++     * @param metadata Pointer to a buffer of bytes representing the value associated with
++     * @param metadataSize The size of the metadata buffer
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the raw handle is invalid.
++     *     - `BAD_VALUE` when the field is constant and can never be set (such as
++     *       BUFFER_ID, NAME, WIDTH, HEIGHT, LAYER_COUNT, PIXEL_FORMAT_REQUESTED and
++     *       USAGE)
++     *     - `NO_RESOURCES` if the set cannot be fulfilled due to unavailability of
++     *        resources.
++     *     - `UNSUPPORTED` when metadataType is unknown/unsupported or setting
++     *       it is unsupported. Unsupported should also be returned if the metadata
++     *       is malformed.
++     */
++    AIMapper_Error (*_Nonnull setStandardMetadata)(buffer_handle_t _Nonnull buffer,
++                                                   int64_t standardMetadataType,
++                                                   const void* _Nonnull metadata,
++                                                   size_t metadataSize);
++
++    /**
++     * Lists all the MetadataTypes supported by IMapper as well as a description
++     * of each supported MetadataType. For StandardMetadataTypes, the description
++     * string can be left empty.
++     *
++     * This list is expected to be static & thus the returned array must be valid for the
++     * lifetime of the process.
++     *
++     * @param outDescriptionList The list of descriptions
++     * @param outNumberOfDescriptions How many descriptions are in `outDescriptionList`
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `UNSUPPORTED` if there's any error
++     */
++    AIMapper_Error (*_Nonnull listSupportedMetadataTypes)(
++            const AIMapper_MetadataTypeDescription* _Nullable* _Nonnull outDescriptionList,
++            size_t* _Nonnull outNumberOfDescriptions);
++
++    /**
++     * Dumps a buffer's metadata.
++     *
++     * @param buffer The buffer to dump the metadata for
++     * @param dumpBufferCallback Callback that will be invoked for each of the metadata fields
++     * @param context A caller-provided context to be passed to the dumpBufferCallback
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the raw handle is invalid.
++     *     - `NO_RESOURCES` if the get cannot be fulfilled due to unavailability of
++     *       resources.
++     */
++    AIMapper_Error (*_Nonnull dumpBuffer)(buffer_handle_t _Nonnull buffer,
++                                          AIMapper_DumpBufferCallback _Nonnull dumpBufferCallback,
++                                          void* _Null_unspecified context);
++
++    /**
++     * Dump the metadata for all imported buffers in the current process
++     *
++     * The HAL implementation should invoke beginDumpCallback before dumping a buffer's metadata,
++     * followed by N calls to dumpBufferCallback for that buffer's metadata fields. The call
++     * sequence should follow this pseudocode:
++     *
++     * for (auto buffer : gListOfImportedBuffers) {
++     *    beginDumpCallback(context);
++     *    for (auto metadata : buffer->allMetadata()) {
++     *        dumpBufferCallback(context, metadata...);
++     *    }
++     * }
++     *
++     * @param beginDumpCallback Signals that a buffer is about to be dumped
++     * @param dumpBufferCallback Callback that will be invoked for each of the metadata fields
++     * @param context A caller-provided context to be passed to beginDumpCallback and
++     *                dumpBufferCallback
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the raw handle is invalid.
++     *     - `NO_RESOURCES` if the get cannot be fulfilled due to unavailability of
++     *       resources.
++     */
++    AIMapper_Error (*_Nonnull dumpAllBuffers)(
++            AIMapper_BeginDumpBufferCallback _Nonnull beginDumpCallback,
++            AIMapper_DumpBufferCallback _Nonnull dumpBufferCallback,
++            void* _Null_unspecified context);
++
++    /**
++     * Returns the region of shared memory associated with the buffer that is
++     * reserved for client use.
++     *
++     * The shared memory may be allocated from any shared memory allocator.
++     * The shared memory must be CPU-accessible and virtually contiguous. The
++     * starting address must be word-aligned.
++     *
++     * This function may only be called after importBuffer() has been called by the
++     * client. The reserved region must remain accessible until freeBuffer() has
++     * been called. After freeBuffer() has been called, the client must not access
++     * the reserved region.
++     *
++     * This reserved memory may be used in future versions of Android to
++     * help clients implement backwards compatible features without requiring
++     * IAllocator/IMapper updates.
++     *
++     * @param buffer Imported buffer handle.
++     * @param outReservedRegion CPU-accessible pointer to the reserved region
++     * @param outReservedSize the size of the reservedRegion that was requested
++     *    in the BufferDescriptorInfo.
++     * @return error Error status of the call, which may be
++     *     - `NONE` upon success.
++     *     - `BAD_BUFFER` if the buffer is invalid.
++     */
++    AIMapper_Error (*_Nonnull getReservedRegion)(buffer_handle_t _Nonnull buffer,
++                                                 void* _Nullable* _Nonnull outReservedRegion,
++                                                 uint64_t* _Nonnull outReservedSize);
++
++} AIMapperV5;
++
++/**
++ * Return value for AIMapper_loadIMapper
++ *
++ * Note: This struct's size is not fixed and callers must never store it by-value as a result.
++ *       Only fields up to those covered by `version` are allowed to be accessed.
++ */
++typedef struct AIMapper {
++    alignas(alignof(max_align_t)) AIMapper_Version version;
++    AIMapperV5 v5;
++} AIMapper;
++
++/**
++ * Loads the vendor-provided implementation of AIMapper
++ * @return Error status of the call.
++ *          - `NONE` upon success
++ *          - `UNSUPPORTED` if no implementation is available
++ */
++AIMapper_Error AIMapper_loadIMapper(AIMapper* _Nullable* _Nonnull outImplementation);
++
++__END_DECLS
