@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
-<p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a></p>
+<p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
 
 <p align="center"><img src="docs/images/android-on-mac.png" width="820" alt="Android 17's desktop running on a MacBook Air: wallpaper, a calendar widget, app folders and the taskbar"></p>
 
@@ -159,9 +159,13 @@ The build scripts are the ones we use, and they expect our folder layout. The co
 
 This stands on the work of [Asahi Linux](https://asahilinux.org), whose people brought Linux to Apple silicon, and of [gbos-vm](https://github.com/skylartaylor/gbos-vm) by Skylar Taylor-Barrick, which first ran this Android on a Mac in a virtual machine. Neither is affiliated with this project; please don't report its problems to them.
 
-## Support
+## Support Inquiline Native
 
 Inquiline Native is free, and I make it in my spare time. If it's useful to you, you can [sponsor its development](https://github.com/sponsors/mehmedian).
+
+### Sponsors
+
+Thank you to everyone who supports Inquiline Native. Sponsors' names will be listed here.
 
 ## License
 
