@@ -123,7 +123,7 @@ The downloads are deleted once Android is installed. Updates don't need them: wh
 | Automatic brightness | Works |
 | Touch ID | Can't work: Apple keeps it for macOS |
 | Video | Decoded by the processor, not by the video hardware |
-| Camera | Works in the Camera app; video calls aren't tested yet |
+| Camera | Works |
 | Motion sensor | Doesn't work yet |
 | External displays | Not tested yet |
 
