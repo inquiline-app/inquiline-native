@@ -85,8 +85,26 @@ index 0d2bf67c..c1997b79 100644
  
    private:
      ChildInterface<ITelephony> mTelephony;
+diff --git a/audio/aidl/default/primary/PrimaryMixer.h b/audio/aidl/default/primary/PrimaryMixer.h
+index 760d42f3..96ec1bd0 100644
+--- a/audio/aidl/default/primary/PrimaryMixer.h
++++ b/audio/aidl/default/primary/PrimaryMixer.h
+@@ -24,8 +24,12 @@ class PrimaryMixer : public alsa::Mixer {
+   public:
+     static constexpr int kInvalidAlsaCard = -1;
+     static constexpr int kInvalidAlsaDevice = -1;
+-    static constexpr int kAlsaCard = 0;
++    // The Mac's own sound card: MAC_CARD of our tinyalsa, which finds the real card by name.
++    static constexpr int kAlsaCard = 32;
+     static constexpr int kAlsaDevice = 0;
++    // The built-in microphones. Not the headset microphone's device, so that a running stream
++    // is reopened when a headset is plugged in or out.
++    static constexpr int kAlsaBuiltInMicDevice = 8;
+ 
+     static PrimaryMixer& getInstance();
+ 
 diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
-index cbcefde7..f4321a94 100644
+index cbcefde7..451e8e9f 100644
 --- a/audio/aidl/default/primary/StreamPrimary.cpp
 +++ b/audio/aidl/default/primary/StreamPrimary.cpp
 @@ -89,6 +89,16 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
@@ -105,4 +123,14 @@ index cbcefde7..f4321a94 100644
 +    }
      if (isStubStreamOnWorker()) {
          return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
+     }
+@@ -144,6 +154,9 @@ bool StreamPrimary::isStubStream() {
+ // static
+ StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
+         const std::vector<AudioDevice>& devices) {
++    if (!devices.empty() && devices[0].type.type == AudioDeviceType::IN_MICROPHONE) {
++        return {primary::PrimaryMixer::kAlsaCard, primary::PrimaryMixer::kAlsaBuiltInMicDevice};
++    }
+     if (devices.empty() || devices[0].address.getTag() != AudioDeviceAddress::id) {
+         return kDefaultCardAndDeviceId;
      }

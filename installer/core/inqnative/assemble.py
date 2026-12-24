@@ -9,7 +9,7 @@ Only vendor_a differs from Google's image. It is rebuilt here, on the user's Mac
 with the same script ASUS uses (kit/ws/scripts/make_mica_security_port.py, installer mode),
 then written back into super (vendor.py). Nothing of Google's or Apple's ships in the app.
 """
-import os, shutil, subprocess, sys, tempfile
+import fnmatch, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from . import events, firmware, sepolicy, vendor
 
@@ -29,7 +29,28 @@ DEVICES = {
         "apple/aop-als-cal.bin": "apple/aop-als-cal.bin",
         "apple/isp_1921_01XX.dat": "apple/isp_1921_01XX.dat",
     },
+    # MacBook Air (M1): BCM4378. A name with * takes every match: modules differ by maker.
+    "j313ap": {
+        "gbnet/firmware/": "brcm/brcmfmac4378*-pcie.apple,shikoku*",
+        "gbhci/firmware/": "brcm/brcmbt4378*-apple,shikoku*",
+        "apple/aop-als-cal.bin": "apple/aop-als-cal.bin",
+        "apple/isp_1820_01XX.dat": "apple/isp_1820_01XX.dat",
+        "apple/isp_1822_02XX.dat": "apple/isp_1822_02XX.dat",
+    },
 }
+
+def device_files(device_class, fw):
+    """{place in the kit's guest folder: linux name} for this Mac's firmware in fw."""
+    if device_class not in DEVICES:
+        raise AssembleError(f"unsupported Mac: {device_class}")
+    out = {}
+    for dest, name in DEVICES[device_class].items():
+        found = sorted(fnmatch.filter(fw, name)) if "*" in name else [name] if name in fw else []
+        if not found:
+            raise AssembleError(f"firmware missing: {name}")
+        for n in found:
+            out[dest + n.split("/")[-1] if dest.endswith("/") else dest] = n
+    return out
 
 class AssembleError(Exception):
     pass
@@ -37,8 +58,7 @@ class AssembleError(Exception):
 def build_vendor(kit, tools, python, stock_vendor, fw, device_class, work, super_src, super_base, als_dir=None):
     """Builds vendor.erofs in work/out from the stock vendor. fw: {linux name: bytes}."""
     kit, tools, work = Path(kit), Path(tools), Path(work)
-    if device_class not in DEVICES:
-        raise AssembleError(f"unsupported Mac: {device_class}")
+    files = device_files(device_class, fw)
     events.step("policy")
     sepolicy.build(super_src, tools, kit / "device/inquiline.cil", work / "sepolicy", base=super_base, vendor=stock_vendor)
     # The kit is read-only (app bundle): a clone of its guest folder takes this Mac's firmware.
@@ -46,16 +66,14 @@ def build_vendor(kit, tools, python, stock_vendor, fw, device_class, work, super
     subprocess.run(["cp", "-cR", str(kit / "guest"), str(guest)], check=True)
     apple = work / "apple"
     apple.mkdir()
-    for dest, name in DEVICES[device_class].items():
-        if name not in fw:
-            raise AssembleError(f"firmware missing: {name}")
+    for dest, name in files.items():
         p = (apple / dest.removeprefix("apple/")) if dest.startswith("apple/") else guest / dest
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(fw[name])
     events.step("vendor")
     env = {"PATH": f"{tools}:/usr/bin:/bin", "GOOGLEBOOK_GUEST_DIR": str(guest),
            "GOOGLEBOOK_APPLE_FIRMWARE": str(apple), "INQUILINE_SEPOLICY": str(work / "sepolicy"),
-           "INQ_VENDOR": str(stock_vendor), "INQ_OUT": str(work / "out"), "INQ_TOOLS": str(tools)}
+           "INQ_DEVICE": device_class.removesuffix("ap"), "INQ_VENDOR": str(stock_vendor), "INQ_OUT": str(work / "out"), "INQ_TOOLS": str(tools)}
     r = subprocess.run([str(python), "-B", str(kit / "ws/scripts/make_mica_security_port.py"), "installer", *FLAGS],
                        env=env, capture_output=True, text=True)
     if r.returncode:

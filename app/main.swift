@@ -46,6 +46,9 @@ final class Model: ObservableObject {
     @Published var write: Step = .waiting
     @Published var writeDetail: String?
     @Published var driversReady = false
+    /// The question that completes an update. Asked once by itself when the app opens with newer drivers.
+    @Published var askDrivers = false
+    private var askedDrivers = false
     @Published var driverUpdate: Step = .waiting
     @Published var driverDetail: String?
     @Published var restarting = false
@@ -67,6 +70,7 @@ final class Model: ObservableObject {
         default: incomplete = false
         }
         driversReady = ready && Kit.updateReady
+        if driversReady && !askedDrivers && driverUpdate == .waiting && !Engine.isRunning { askedDrivers = true; askDrivers = true }
         // Started by an earlier run of the app and still going: show it.
         if driverUpdate == .waiting, case .running? = Engine.updateStatus() { watchDriverUpdate() }
         // Android is on the disk: Google's image and Apple's files (8 GB) are not needed any more.
@@ -261,7 +265,6 @@ final class Model: ObservableObject {
 struct ContentView: View {
     @StateObject private var model = Model()
     @StateObject private var updates = AppUpdates()
-    @State private var confirmDrivers = false
     @State private var startup: StartupOS = .macOS
     @State private var macSizeGB: Double = 0
     @State private var confirmRemove = false
@@ -308,7 +311,7 @@ struct ContentView: View {
         } message: {
             Text("macOS gets \(Int(macSizeGB.rounded())) GB and Android \(Int((androidBytes / 1_000_000_000))) GB. Your files and apps stay as they are. This takes a few minutes; keep the Mac on and plugged in.\n\nEnter your Mac password to allow this.")
         }
-        .alert("Update Android?", isPresented: $confirmDrivers) {
+        .alert("Update Android?", isPresented: $model.askDrivers) {
             Button("Update") { model.updateDrivers() }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -369,12 +372,12 @@ struct ContentView: View {
                 Text("Updating Android")
                 if let d = model.driverDetail { Text(d) }
             }
-        } else if model.driversReady && !model.installing {
+        } else if model.driversReady && !model.installing && updates.available == nil { // a newer app comes first
             LabeledContent {
-                Button("Update…") { confirmDrivers = true }.buttonStyle(.borderedProminent).disabled(model.removing)
+                Button("Update…") { model.askDrivers = true }.buttonStyle(.borderedProminent).disabled(model.removing)
             } label: {
-                Text("Android update")
-                Text("New Mac drivers are ready. Your apps and data stay.")
+                Text("Finish the update")
+                Text("Android gets the new Mac drivers. Your apps and data stay.")
             }
         }
     }

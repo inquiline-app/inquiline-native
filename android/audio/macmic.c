@@ -10,9 +10,8 @@
  *
  * and hands Android 48 kHz mono 16-bit.
  *
- * The HAL opens every capture device on card 0 device 0 (see macspk_parser.c), so when the
- * jack reports a headset mic ("Headset Mic Jack" on card 0), this plugin passes the jack
- * codec's own capture (card 0 device 0, opened with PCM_FORCE_HW) straight through instead.
+ * Device 0 of the same card is the headset mic (see macspk_parser.c): there the plugin passes
+ * the jack codec's own capture (macaudio device 0, opened with PCM_FORCE_HW) straight through.
  *
  * The beamformer is a C port of triforce (Copyright (C) 2024 James Calligeros, GPL-2.0-or-later,
  * https://github.com/chadmed/triforce) with its Hilbert IIR (Signalsmith Audio, 0BSD).
@@ -31,6 +30,7 @@
 #include <time.h>
 #include <android/log.h>
 #include <sound/asound.h>
+#include <tinyalsa/mac_card.h>
 #include <tinyalsa/asoundlib.h>
 #include <tinyalsa/plugin.h>
 
@@ -39,11 +39,11 @@
 
 #define RATE 48000
 #define MICS 3
-#define MAX_CARDS 8
 
-/* asahi-audio firs/j415/mic.json */
-static const float in_gain[MICS] = {2.0f, 2.0f, 3.0f};
-#define H_ANGLE 80.0f
+/* asahi-audio firs/<model>/mic.json: the J415's; the J313 differs in these two (see find_aop_card) */
+static float in_gain[MICS] = {2.0f, 2.0f, 3.0f};
+static float h_angle = 80.0f;
+#define H_ANGLE h_angle
 #define V_ANGLE 0.0f
 #define OPT_FREQ 1100.0f
 #define T_WIN 500.0f
@@ -296,7 +296,7 @@ static inline float bq(struct biquad *q, float x) {
 }
 
 /* ---------- plugin ---------- */
-#define JACK_CARD 0
+#define JACK_CARD MAC_CARD /* found by name, see mac_card.h */
 #define JACK_DEVICE 0
 
 struct macmic {
@@ -314,29 +314,33 @@ struct macmic {
     struct biquad hpf;
     /* level log, once a second */
     double sq_in[MICS], sq_out;
+    double jack_dc;
+    int jack_peak;
     size_t lvl_n;
 };
 
-/* The AOP capture card is the one whose name ends in "HPAI" (see aop_audio.rs). */
+/* The AOP capture card, by its driver's name (see aop_audio.rs). */
 static int find_aop_card(void) {
-    for (int c = 0; c < MAX_CARDS; c++) {
-        struct mixer *mx = mixer_open(c);
-        if (!mx) continue;
-        const char *name = mixer_get_name(mx);
-        int hit = name && strstr(name, "HPAI");
-        mixer_close(mx);
-        if (hit) return c;
-    }
-    return -1;
+    int c = mac_card_find(MAC_MICS_DRIVER);
+    struct mixer *mx = c < 0 ? NULL : mixer_open(c);
+    if (!mx) return -1;
+    const char *name = mixer_get_name(mx);
+    if (name && strstr(name, "J313")) { in_gain[2] = 2.0f; h_angle = 120.0f; }
+    mixer_close(mx);
+    return c;
 }
 
-static int headset_mic_present(void) {
-    struct mixer *mx = mixer_open(JACK_CARD);
-    if (!mx) return 0;
-    struct mixer_ctl *c = mixer_get_ctl_by_name(mx, "Headset Mic Jack");
-    int on = c ? mixer_ctl_get_value(c, 0) > 0 : 0;
+/* The jack codec's own recording settings, as they are when a recording starts. */
+static void log_jack_controls(void) {
+    struct mixer *mx = mixer_open(MAC_CARD);
+    if (!mx) { ALOGE("jack controls: no macaudio card"); return; }
+    for (unsigned int i = 0; i < mixer_get_num_ctls(mx); i++) {
+        struct mixer_ctl *c = mixer_get_ctl(mx, i);
+        const char *n = c ? mixer_ctl_get_name(c) : NULL;
+        if (!n || (!strstr(n, "Headset") && !(strstr(n, "Jack") && (strstr(n, "ADC") || strstr(n, "WNF") || strstr(n, "HPF"))))) continue;
+        ALOGI("jack control: %s = %d", n, mixer_ctl_get_value(c, 0));
+    }
     mixer_close(mx);
-    return on;
 }
 
 static void dsp_reset(struct macmic *m) {
@@ -402,7 +406,7 @@ static int mm_hw_params(struct pcm_plugin *plugin, struct snd_pcm_hw_params *par
     m->period_count = interval(params, SNDRV_PCM_HW_PARAM_PERIODS);
     m->buffer_size = m->period_size * m->period_count;
     if (m->hw) { pcm_close(m->hw); m->hw = NULL; }
-    m->jack = headset_mic_present();
+    m->jack = plugin->device == JACK_DEVICE;
     if (m->jack) {
         struct pcm_config jc = {
             .channels = 1, .rate = RATE, .period_size = m->period_size,
@@ -416,10 +420,12 @@ static int mm_hw_params(struct pcm_plugin *plugin, struct snd_pcm_hw_params *par
             return -ENODEV;
         }
         ALOGI("headset mic open: period %u x %u", m->period_size, m->period_count);
+        log_jack_controls();
         return 0;
     }
     if (m->hw_card < 0) m->hw_card = find_aop_card();
     if (m->hw_card < 0) { ALOGE("no AOP microphone card"); return -ENODEV; }
+    dsp_reset(m); /* the model's angle is known now */
     struct pcm_config cfg = {
         .channels = MICS, .rate = RATE, .period_size = m->period_size,
         .period_count = m->period_count, .format = PCM_FORMAT_FLOAT_LE,
@@ -478,6 +484,18 @@ static int mm_readi(struct pcm_plugin *plugin, struct snd_xferi *x) {
     if (m->jack) {
         int r = pcm_readi(m->hw, out, x->frames);
         if (r < 0) { ALOGE("headset mic read failed: %s", pcm_get_error(m->hw)); return r; }
+        for (int s = 0; s < r; s++) {
+            int v = out[s], a = v < 0 ? -v : v;
+            m->sq_out += (double)v * v;
+            m->jack_dc += v;
+            if (a > m->jack_peak) m->jack_peak = a;
+        }
+        m->lvl_n += r;
+        if (m->lvl_n >= RATE) {
+            ALOGI("level: headset mic %.1f dBFS, peak %d, offset %.0f",
+                  10 * log10(m->sq_out / m->lvl_n / (32768.0 * 32768.0) + 1e-13), m->jack_peak, m->jack_dc / m->lvl_n);
+            m->sq_out = 0; m->jack_dc = 0; m->jack_peak = 0; m->lvl_n = 0;
+        }
         x->result = r;
         m->appl += r;
         return 0;

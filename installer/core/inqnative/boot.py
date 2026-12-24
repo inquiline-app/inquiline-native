@@ -56,10 +56,12 @@ def firmware_files(pkg_dir):
                 out[m.name] = out[m.linkname]
     return out
 
-def build_initrd(state, kit, tools, pkg_dir, device_files):
+def build_initrd(state, kit, tools, pkg_dir, device_class):
+    from .assemble import device_files
+    fw = firmware_files(pkg_dir)
     dev = f"/dev/r{state['area']['dev']}"
     return make_initrd(_read_part(dev, state, "init_boot_a"), _read_part(dev, state, "vendor_boot_a"),
-                       kit, tools, firmware_files(pkg_dir), device_files)
+                       kit, tools, fw, list(device_files(device_class, fw).values()))
 
 def make_initrd(init_boot, vendor_boot, kit, tools, fw, device_files):
     mine = {n: fw[n] for n in device_files if n.startswith("brcm/")}
@@ -217,10 +219,10 @@ def install_stub(state, kit, apple_dir, owner=None, password=None):
     ins.prepare_for_step2()
     return {"vgid": ins.osi.vgid, "system": ins.osi.system, "blessed": blessed}
 
-def run(state, kit, tools, apple_dir, pkg_dir, device_files, owner=None, password=None):
+def run(state, kit, tools, apple_dir, pkg_dir, device_class, owner=None, password=None):
     with contextlib.redirect_stdout(sys.stderr):      # Asahi code prints progress text
         events.step("initrd")
-        img = build_initrd(state, kit, tools, pkg_dir, device_files)
+        img = build_initrd(state, kit, tools, pkg_dir, device_class)
         events.step("esp")
         fill_esp(state, kit, pkg_dir, img)
         events.step("stub")

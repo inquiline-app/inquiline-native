@@ -2,6 +2,28 @@
 from pathlib import Path
 import os,subprocess
 R=Path(__file__).resolve().parents[1]
+# CPU speeds of the Macs in kHz (operating points of the kernel's t8112/t8103 device trees, without
+# the boost ones): efficiency cores (cpu0-3), performance cores (cpu4-7).
+MAC_CPU={'j415':([600000,912000,1284000,1752000,2004000,2256000,2424000],
+                 [660000,924000,1188000,1452000,1704000,1968000,2208000,2400000,2568000,2724000,2868000,2988000,3096000,3204000]),
+         'j313':([600000,972000,1332000,1704000,2064000],
+                 [600000,828000,1056000,1284000,1500000,1728000,1956000,2184000,2388000,2592000,2772000,2988000])}
+def mac_powerhint(text,device):
+ # Google's table is for a Qualcomm chip: a second group of fast cores at cpu8, which the power
+ # HAL then tries to write twice a second for ever, a lowest speed above the Mac's own, and a
+ # battery saver limit above the Mac's top speed, which limits nothing. Same table, the Mac's
+ # cores and speeds; the battery saver keeps Google's share of the top speed (85%).
+ import json
+ j=json.loads(text);little,big=MAC_CPU[device];top={}
+ for n in j['Nodes']:
+  if not n['Name'].startswith('CPU'):continue
+  isbig='Big' in n['Name'];top[n['Name']]=int(n['Values'][0]);n['Values']=[str(v) for v in reversed(big if isbig else little)]
+  if isbig:n['Paths']=[p for p in n['Paths'] if '/cpu4/' in p];assert len(n['Paths'])==1
+ for a in j['Actions']:
+  if a['Node'] in top:
+   sp=big if 'Big' in a['Node'] else little;want=int(a['Value'])/top[a['Node']]*sp[-1]
+   a['Value']=str(min(sp,key=lambda v:abs(v-want)))
+ return json.dumps(j,indent=4)+'\n'
 def apply(add,original):
  B=R/'experiments/mesa-android-build';O=R/'artifacts/graphics-port-review/mesa-runtime'
  if not os.environ.get('GOOGLEBOOK_GUEST_DIR'):O.mkdir(exist_ok=True)  # the installer kit is read-only
@@ -63,10 +85,14 @@ service vendor.gbhci /vendor/bin/gbhci /data/vendor/gbhci/hci
 on post-fs-data
     mkdir /data/vendor/gbhci 0755 root root
 ''','vendor_configs_file')
- # Trackpad firmware (macOS-extracted, from the Asahi install); dockchannel-hid loads it when the trackpad opens.
- add('firmware/apple/tpmtfw-j415.bin',(Path(os.environ.get('GOOGLEBOOK_APPLE_FIRMWARE','/lib/firmware/vendor/apple'))/'tpmtfw-j415.bin').read_bytes(),'vendor_firmware_file')
+ # This Mac's own Apple files. INQ_DEVICE is the Mac the image is built for (the installer sets it).
+ # Trackpad firmware: M2 Macs only; dockchannel-hid loads it when the trackpad opens (the M1's
+ # SPI trackpad needs none). isp_*: the camera sensor's calibration, loaded when the camera starts.
+ AF=Path(os.environ.get('GOOGLEBOOK_APPLE_FIRMWARE','/lib/firmware/vendor/apple'))
+ TPMTFW,ISP={'j415':(['tpmtfw-j415.bin'],['isp_1921_01XX.dat']),'j313':([],['isp_1820_01XX.dat','isp_1822_02XX.dat'])}[os.environ.get('INQ_DEVICE','j415')]
+ for f in TPMTFW:add('firmware/apple/'+f,(AF/f).read_bytes(),'vendor_firmware_file')
  # Ambient light sensor calibration for the AOP ALS driver (this Mac's own data).
- add('firmware/apple/aop-als-cal.bin',(Path(os.environ.get('GOOGLEBOOK_APPLE_FIRMWARE','/lib/firmware/vendor/apple'))/'aop-als-cal.bin').read_bytes(),'vendor_firmware_file')
+ add('firmware/apple/aop-als-cal.bin',(AF/'aop-als-cal.bin').read_bytes(),'vendor_firmware_file')
  for f in sorted((G/'firmware').iterdir()):add('firmware/brcm/'+f.name,f.read_bytes(),'vendor_firmware_file')
  add('etc/init/macbook.rc',b'''# The Qualcomm Wi-Fi HAL switches its driver on by writing to /dev/wlan; brcmfmac needs no switch.
 on early-boot
@@ -85,7 +111,7 @@ on early-init
  # from FIXED_PERFORMANCE) must be the kernel's schedutil, or the CPUs stay at full speed.
  ph=original('etc/powerhint.json').decode()
  assert ph.count('"walt"')==1
- add('etc/powerhint.json',ph.replace('"walt"','"schedutil"').encode(),'vendor_configs_file',0o644)
+ add('etc/powerhint.json',mac_powerhint(ph.replace('"walt"','"schedutil"'),os.environ.get('INQ_DEVICE','j415')).encode(),'vendor_configs_file',0o644)
  # Charge limit: Android sends it to IDesktopPowerChargeControl. Our HAL
  # (device/inquiline/j415/charge, built in AOSP) sets the Mac SMC limit; the stock Qualcomm
  # one, which drives nodes this Mac does not have, is switched off.
@@ -104,8 +130,7 @@ on early-init
  add('etc/init/vendor.inquiline.camera-provider.rc',(CAM/'vendor.inquiline.camera-provider.rc').read_bytes(),'vendor_configs_file')
  add('etc/vintf/manifest/vendor.inquiline.camera-provider.xml',(CAM/'vendor.inquiline.camera-provider.xml').read_bytes(),'vendor_configs_file')
  add('etc/external_camera_config.xml',(CAM/'external_camera_config.xml').read_bytes(),'vendor_configs_file')
- # Camera calibration (macOS-extracted, from the Asahi install); apple-isp loads it when the camera starts.
- add('firmware/apple/isp_1921_01XX.dat',(Path(os.environ.get('GOOGLEBOOK_APPLE_FIRMWARE','/lib/firmware/vendor/apple'))/'isp_1921_01XX.dat').read_bytes(),'vendor_firmware_file')
+ for f in ISP:add('firmware/apple/'+f,(AF/f).read_bytes(),'vendor_firmware_file')
  # Sensors: our sub-HAL (device/inquiline/j415/sensors, built in AOSP) serves the Mac's
  # ambient light sensor to Android's sensors multihal (display and keyboard brightness).
  add('lib64/sensors.inquiline.so',(Path(os.environ['GOOGLEBOOK_GUEST_DIR'])/'sensors/sensors.inquiline.so').read_bytes(),'vendor_file',0o644)
@@ -122,10 +147,11 @@ on early-init
  # or writer has one buffer of slack instead of overrunning (capture dropouts heard as crackle).
  props['ro.hardware.audio.tinyalsa.period_count']='8'
  props['ro.hardware.audio.tinyalsa.period_size_multiplier']='2'
- props['vendor.hwc.drm.device']='/dev/dri/card2'
  # Apple's display controller takes one plane here: every overlay-plane test commit fails
  # (Test-only ret=-22) and the frame falls back to client composition anyway. Skip the tests.
  props['ro.vendor.hwc.use_overlay_planes']='0'
+ # Bluetooth sound is encoded by Android itself; the stock value hands it to Qualcomm's sound chip.
+ props['ro.bluetooth.a2dp_offload.supported']='false'
  # Apple silicon runs Linux KVM, not Qualcomm's Gunyah: no protected VMs, so no Trusty
  # security VM (KeyMint and Gatekeeper are the software ones). The stock values make init
  # start the Trusty VM launcher again and again; it aborts each time.
@@ -134,7 +160,7 @@ on early-init
  # Processor shown in Settings > About (the stock values are Qualcomm's). Information only:
  # Play certification uses the product identity, which stays Google's.
  props['ro.soc.manufacturer']='Apple'
- props['ro.soc.model']='M2'
+ props['ro.soc.model']={'j415':'M2','j313':'M1'}[os.environ.get('INQ_DEVICE','j415')]
  # Default device name on a fresh install: a static overlay on SettingsProvider, built
  # in device/inquiline/j415/overlay/SettingsProviderMac (Bluetooth follows the device name).
  if os.environ.get('GOOGLEBOOK_GUEST_DIR'):

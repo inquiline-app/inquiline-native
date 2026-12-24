@@ -7,10 +7,9 @@ import Compression
 // Nothing of Apple's is shipped in the app.
 
 enum AppleFiles {
-    /// The macOS restore image each supported Mac's stub is built from (Asahi's choice for M2).
-    static let ipsw: [String: URL] = [
-        "Mac14,15": URL(string: "https://updates.cdn-apple.com/2023SummerFCS/fullrestores/032-69606/D3E05CDF-E105-434C-A4A1-4E3DC7668DD0/UniversalMac_13.5_22G74_Restore.ipsw")!,
-    ]
+    /// The macOS restore image each supported Mac's stub is built from (Asahi's choice for M1 and M2).
+    static let ipsw: [String: URL] = ["MacBookAir10,1": ventura, "Mac14,15": ventura]
+    private static let ventura = URL(string: "https://updates.cdn-apple.com/2023SummerFCS/fullrestores/032-69606/D3E05CDF-E105-434C-A4A1-4E3DC7668DD0/UniversalMac_13.5_22G74_Restore.ipsw")!
 
     static var dir: URL {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]

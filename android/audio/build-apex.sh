@@ -31,15 +31,14 @@ cp $M/{libmacspk,libmacmic,libsndcardparser,libtinyalsav2,libasound}.so root/lib
 cp $M/speakersafetyd root/bin/hw/android.hardware.audio.speakersafetyd
 cp $M/macjack root/bin/hw/android.hardware.audio.macjack
 rm -rf root/etc/alsa; cp -r $M/alsaconf root/etc/alsa
-mkdir -p root/etc/speakersafetyd/apple; cp $M/j415.conf root/etc/speakersafetyd/apple/
+mkdir -p root/etc/speakersafetyd/apple; cp $M/j313.conf $M/j415.conf root/etc/speakersafetyd/apple/
 cat >> root/etc/android.hardware.audio.service-aidl.example.rc <<'RC'
 
-# MacBook speakers: speaker protection daemon (AsahiLinux speakersafetyd).
+# MacBook speakers: speaker protection daemon (AsahiLinux speakersafetyd). It finds the model by the sound card.
 service vendor.speakersafetyd /apex/com.android.hardware.audio/bin/hw/android.hardware.audio.speakersafetyd -c /apex/com.android.hardware.audio/etc/speakersafetyd/ -m 7
     class hal
     user audioserver
     group audio
-    setenv SPEAKERSAFETYD_MACHINE apple,j415
     stdio_to_kmsg
 
 # MacBook headphone jack: codec mixer setup (AsahiLinux UCM values).

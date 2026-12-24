@@ -59,6 +59,7 @@ static long h4_len(const uint8_t *b, size_t n) {
 // then fail to establish) and puts flags in the PHY fields of extended advertising reports.
 static void fixup_event(uint8_t *b, ssize_t n) {
   if (n < 3 || b[0] != 4) return;
+  if (b[1] == 0x0e && n >= 7 && b[4] == 0x57 && b[5] == 0xfc) klog("sound priority: controller says 0x%02x", b[6]);
   if (b[1] == 0x0e && n >= 15 && b[4] == 0x03 && b[5] == 0x20 && b[6] == 0) {
     if (b[8] & 0x08) { b[8] &= ~0x08; klog("cleared LE Coded PHY feature"); }
   } else if (b[1] == 0x3e && n >= 5 && b[3] == 0x0d) {
@@ -67,6 +68,33 @@ static void fixup_event(uint8_t *b, ssize_t n) {
       b[o + 9] &= 0x1f; b[o + 10] &= 0x1f;
       o += 24 + b[o + 23];
     }
+  }
+}
+
+// While Apple's controllers scan for LE devices they send no sound, even with the priority below, and
+// Android's background scans listen up to 183 ms at a stretch: headphones run dry. The same share of
+// time in pieces of 30 ms lets the sound through in between.
+#define SCAN_PIECE 48
+static unsigned last_iv, last_w;
+static void split_scan(uint8_t *p) {  // interval, window: 16-bit little endian, units of 0.625 ms
+  unsigned iv = p[0] | p[1] << 8, w = p[2] | p[3] << 8;
+  if (w <= SCAN_PIECE || w >= iv) return;  // short already, or scanning without a break on purpose
+  unsigned niv = iv * SCAN_PIECE / w;
+  p[0] = niv; p[1] = niv >> 8; p[2] = SCAN_PIECE; p[3] = 0;
+  if (iv != last_iv || w != last_w) klog("scan %u/%u -> %d/%u", w, iv, SCAN_PIECE, niv);
+  last_iv = iv; last_w = w;
+}
+
+// Android asks Broadcom controllers to send the sound first (vendor command 0xfc57: handle, priority)
+// with values of Broadcom's phone chips (0xff, 0xf3, 0xf6). Apple's take 0 or 1, as in Linux's
+// net/bluetooth/brcm.c; without the priority, sound drops out while something scans for devices.
+static void fixup_command(uint8_t *b, long n) {
+  if (n >= 11 && b[0] == 1 && b[1] == 0x0b && b[2] == 0x20) split_scan(b + 5);  // LE Set Scan Parameters
+  if (n >= 7 && b[0] == 1 && b[1] == 0x41 && b[2] == 0x20)                       // LE Set Extended Scan Parameters
+    for (long o = 7; o + 5 <= n; o += 5) split_scan(b + o + 1);
+  if (n == 7 && b[0] == 1 && b[1] == 0x57 && b[2] == 0xfc && b[3] == 3) {
+    klog("sound priority 0x%02x -> %d", b[6], !!b[6]);
+    b[6] = !!b[6];
   }
 }
 
@@ -101,6 +129,7 @@ int main(int argc, char **argv) {
           long l = h4_len(in, have);
           if (l < 0) { klog("bad H4 type 0x%02x, dropping %zu bytes", in[0], have); have = 0; break; }
           if (l == 0 || (size_t)l > have) break;
+          fixup_command(in, l);
           if (write(s, in, l) < 0) klog("send: %s", strerror(errno));
           memmove(in, in + l, have - l); have -= l;
         }

@@ -17,6 +17,22 @@ diff -ruN a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
     }
  
     if (dev->debug & AGX_DBG_1QUEUE) {
+diff -ruN a/src/asahi/vulkan/00-hk-defaults.conf b/src/asahi/vulkan/00-hk-defaults.conf
+--- a/src/asahi/vulkan/00-hk-defaults.conf	2026-10-01 17:39:53.000000000 +0300
++++ b/src/asahi/vulkan/00-hk-defaults.conf	2026-12-23 03:05:03.689131329 +0300
+@@ -1,6 +1,12 @@
+ <?xml version="1.0"?>
+ <driconf>
+     <device driver="hk">
++        <!-- Inquiline: many games offer 60 FPS only on the phone GPUs they list, and Apple's
++             isn't one. Android's apps see the name of one of those; what the GPU can do is
++             still the Mac's, as the rest of its properties say. -->
++        <application name="Android apps" executable_regexp=".*">
++            <option name="force_vk_devicename" value="Adreno (TM) 740"/>
++        </application>
+         <engine engine_name_match="DXVK|vkd3d">
+            <!--
+               The amount of bug reports we get about Honeykrisp being slow
 diff -ruN a/src/asahi/vulkan/hk_android.c b/src/asahi/vulkan/hk_android.c
 --- a/src/asahi/vulkan/hk_android.c	1970-01-01 02:00:00.000000000 +0200
 +++ b/src/asahi/vulkan/hk_android.c	2026-12-17 13:08:25.727765193 +0300
@@ -761,6 +777,22 @@ diff -ruN a/src/asahi/vulkan/meson.build b/src/asahi/vulkan/meson.build
  hk_drirc = custom_target(
    'hk_drirc',
    input  : [files('hk_drirc_gen.py'), drirc_gen, '00-hk-defaults.conf'],
+diff -ruN a/src/gallium/drivers/asahi/00-asahi-defaults.conf b/src/gallium/drivers/asahi/00-asahi-defaults.conf
+--- a/src/gallium/drivers/asahi/00-asahi-defaults.conf	2026-10-01 17:39:53.000000000 +0300
++++ b/src/gallium/drivers/asahi/00-asahi-defaults.conf	2026-12-23 03:05:03.689880790 +0300
+@@ -1,6 +1,12 @@
+ <?xml version="1.0"?>
+ <driconf>
+     <device driver="asahi">
++        <!-- Inquiline: many games offer 60 FPS only on the phone GPUs they list, and Apple's
++             isn't one. Android's apps see the name of one of those; what the GPU can do is
++             still the Mac's, as the rest of its properties say. -->
++        <application name="Android apps" executable_regexp=".*">
++            <option name="force_gl_renderer" value="Adreno (TM) 740"/>
++        </application>
+         <!-- Override GL renderer for known web browsers since one or more
+              web security frameworks apparently block clients with "Apple"
+              in the the renderer string if the OS is not one of Apple's.
 diff -ruN a/src/util/u_gralloc/meson.build b/src/util/u_gralloc/meson.build
 --- a/src/util/u_gralloc/meson.build	2026-10-01 17:39:53.000000000 +0300
 +++ b/src/util/u_gralloc/meson.build	2026-12-15 17:31:07.488897596 +0300
@@ -1661,3 +1693,35 @@ diff -ruN a/src/util/u_gralloc/vm_imapper5.h b/src/util/u_gralloc/vm_imapper5.h
 +AIMapper_Error AIMapper_loadIMapper(AIMapper* _Nullable* _Nonnull outImplementation);
 +
 +__END_DECLS
+diff -ruN a/src/vulkan/runtime/vk_instance.c b/src/vulkan/runtime/vk_instance.c
+--- a/src/vulkan/runtime/vk_instance.c	2026-10-01 17:39:53.000000000 +0300
++++ b/src/vulkan/runtime/vk_instance.c	2026-12-23 18:52:48.674988563 +0300
+@@ -23,6 +23,7 @@
+ 
+ #include "vk_instance.h"
+ 
++#include "util/detect_os.h"
+ #include "util/libdrm.h"
+ #include "util/perf/cpu_trace.h"
+ 
+@@ -347,9 +348,19 @@
+    if (func != NULL)
+       return func;
+ 
++   /* Android's loader (libvulkan, GetPhysicalDeviceSurfaceFormatsKHR) calls the
++    * driver's vkGetPhysicalDeviceImageFormatProperties2 without checking it, also
++    * for apps that create a Vulkan 1.0 instance. Hand out the 1.1 physical-device
++    * functions always; apps only ever see what the loader itself lets through.
++    */
++   uint32_t pdev_api_version = instance->app_info.api_version;
++#if DETECT_OS_ANDROID
++   pdev_api_version = MAX2(pdev_api_version, VK_API_VERSION_1_1);
++#endif
++
+    func = vk_physical_device_dispatch_table_get_if_supported(&vk_physical_device_trampolines,
+                                                              name,
+-                                                             instance->app_info.api_version,
++                                                             pdev_api_version,
+                                                              &instance->enabled_extensions);
+    if (func != NULL)
+       return func;

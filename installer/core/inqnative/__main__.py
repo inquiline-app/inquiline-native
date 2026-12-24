@@ -7,7 +7,7 @@
 import argparse, json, os, platform, plistlib, shutil, subprocess, sys
 from . import events, google, layout, install, stream, update
 
-SUPPORTED = {"Mac14,2": "MacBook Air (13-inch, M2, 2022)", "Mac14,15": "MacBook Air (15-inch, M2, 2023)"}
+SUPPORTED = {"MacBookAir10,1": "MacBook Air (M1, 2020)", "Mac14,2": "MacBook Air (13-inch, M2, 2022)", "Mac14,15": "MacBook Air (15-inch, M2, 2023)"}
 
 def sh(*a):
     return subprocess.run(a, stdout=subprocess.PIPE, text=True).stdout.strip()

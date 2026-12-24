@@ -40,8 +40,8 @@ What we change in the projects below is in this repository. For the parts under 
 | [minigbm](https://chromium.googlesource.com/chromiumos/platform/minigbm) | as in that build | BSD-3-Clause | <https://android.googlesource.com/platform/external/minigbm> | none |
 | Camera service (AOSP's external camera provider) | Android 17 | Apache-2.0 | <https://android.googlesource.com> | `android/camera`, `android/device/j415/camera` |
 | Sensors service (AOSP example) | Android 17 | Apache-2.0 | <https://android.googlesource.com> | `android/device/j415/sensors` |
-| [speakersafetyd](https://github.com/AsahiLinux/speakersafetyd) | 2.0.1 | MIT | <https://github.com/AsahiLinux/speakersafetyd> | none |
-| [asahi-audio](https://github.com/AsahiLinux/asahi-audio) speaker filters | 4.2 | MIT | <https://github.com/AsahiLinux/asahi-audio> | converted for Android: `android/audio/ir_j415.h` |
+| [speakersafetyd](https://github.com/AsahiLinux/speakersafetyd) | 2.0.1 | MIT | <https://github.com/AsahiLinux/speakersafetyd> | `android/audio/speakersafetyd-main.rs` |
+| [asahi-audio](https://github.com/AsahiLinux/asahi-audio) speaker filters | 4.2 | MIT | <https://github.com/AsahiLinux/asahi-audio> | converted for Android: `android/audio/ir_j415.h`, `android/audio/ir_j313.h` |
 | [triforce](https://github.com/chadmed/triforce) microphone filter, © James Calligeros | c109cae | GPL-2.0-or-later | <https://github.com/chadmed/triforce> | rewritten in C: `android/audio/macmic.c`, under the same license |
 | [alsa-lib](https://www.alsa-project.org) | 1.2.14 | LGPL-2.1-or-later | <https://www.alsa-project.org/files/pub/lib/> | none; a separate dynamic library |
 | [tinyalsa](https://github.com/tinyalsa/tinyalsa) | as in Android 17 | BSD-3-Clause | <https://android.googlesource.com/platform/external/tinyalsa_new> | plugins switched on and put first: `android/audio/tinyalsa-plugins.py` |

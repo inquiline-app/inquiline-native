@@ -13,6 +13,8 @@ swiftc -O -target arm64-apple-macos14.0 -parse-as-library main.swift Remover.swi
 # The icon: Inquiline's own.
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Info.plist "$APP/Contents/Info.plist"; cp Licenses.txt "$APP/Contents/Resources/Licenses.txt"
+# A test update (make-test-update.sh) is numbered after the release, 2.1, 2.2..., so the next release still updates it.
+[ -z "$TEST_BUILD" ] || /usr/libexec/PlistBuddy -c "Set CFBundleVersion $TEST_BUILD" "$APP/Contents/Info.plist"
 # Engine: Python + our tools (tools/build-macos-tools.sh), installer core, vendor kit (gb/kit.sh on ASUS).
 rm -rf "$E"; mkdir -p "$E"
 cp -R $I/tools/out/python $I/tools/out/bin "$E/"

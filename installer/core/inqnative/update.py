@@ -73,7 +73,7 @@ def run(whole, kit, tools, device_class, installed=None):
                 built = assemble.build_vendor(kit, tools, sys.executable, stock, fw, device_class, work, f"/dev/{sup}", 0)
                 events.step("initrd")
                 img = boot.make_initrd(_read_all(parts["init_boot_a"]), _read_all(parts["vendor_boot_a"]), kit, tools, fw,
-                                       list(assemble.DEVICES[device_class].values()))
+                                       list(assemble.device_files(device_class, fw).values()))
                 files = boot.esp_files(kit, img)
                 events.step("write-vendor")
                 vendor.write(f, 0, size, built, before_switch=lambda: boot.stage_esp(mnt, files))

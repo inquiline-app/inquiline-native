@@ -67,3 +67,17 @@ new='''    if (plugin->state == PCM_PLUG_STATE_PREPARED) {
     return plug_data->ops->readi_frames(plugin, x);'''
 if new not in s:
     assert s.count(old)==1; open(pp,'w').write(s.replace(old,new)); print('ok2')
+
+# 3. MAC_CARD (mac_card.h, mac_card.c): opening the hardware looks up the real card by name.
+s=open(p).read()
+if 'mac_card_real' not in s:
+    a='    pcm->fd = pcm->ops->open(card, device, flags, &pcm->data, NULL);\n    }\n'
+    assert s.count(a)==1; s=s.replace(a,a.replace('open(card,','open(mac_card_real(card),'))
+    a='    fd = ops->open(card, device, flags, &data, snd_node);\n\n#ifdef TINYALSA_USES_PLUGINS\n'
+    assert s.count(a)==1; s=s.replace(a,a.replace('open(card,','open(mac_card_real(card),'))
+    a='#include <tinyalsa/pcm.h>\n'; assert s.count(a)==1; s=s.replace(a,a+'#include <tinyalsa/mac_card.h>\n'); open(p,'w').write(s)
+mp=p.replace('pcm.c','mixer.c'); s=open(mp).read()
+if 'mac_card_real' not in s:
+    a='h_status = mixer_grp_open(mixer, card, true);'; assert s.count(a)==1; s=s.replace(a,'h_status = mixer_grp_open(mixer, mac_card_real(card), true);')
+    a='#include <tinyalsa/mixer.h>\n'; assert s.count(a)==1; s=s.replace(a,a+'#include <tinyalsa/mac_card.h>\n'); open(mp,'w').write(s)
+print('ok3')

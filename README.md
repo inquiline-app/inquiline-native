@@ -7,14 +7,17 @@
 <p align="center"><b>Google's own desktop Android 17, native on Mac.</b><br>Installed next to macOS. Not a custom ROM, not a virtual machine.</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-beta-orange" alt="Beta">
-  <img src="https://img.shields.io/badge/Mac-MacBook%20Air%2015%E2%80%B3%20M2-lightgrey" alt="MacBook Air 15-inch, M2">
+  <img src="https://img.shields.io/badge/Mac-MacBook%20Air%2015%E2%80%B3%20M2%20%7C%2013%E2%80%B3%20M1-lightgrey" alt="MacBook Air: 15-inch with M2, 13-inch with M1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
 
-<p align="center"><img src="docs/images/android-on-mac.png" width="820" alt="Android 17's desktop running on a MacBook Air: wallpaper, a calendar widget, app folders and the taskbar"></p>
+<p align="center">
+  <img src="docs/images/android-on-mac.png" width="52%" alt="Android 17's desktop on the 15-inch MacBook Air with M2: wallpaper, a calendar widget, app folders and the taskbar">
+  <img src="docs/images/android-on-mac-m1.png" width="46%" alt="The same desktop on the 13-inch MacBook Air with M1">
+  <br><sub>15-inch MacBook Air with M2, and 13-inch MacBook Air with M1</sub>
+</p>
 
 Inquiline Native puts Google's desktop Android on your Mac's disk, beside macOS. It starts on the Mac's own hardware, with no virtual machine in between.
 
@@ -28,9 +31,10 @@ If you want Android apps in windows on your Mac desktop, that's [Inquiline](http
 
 ## Before you install
 
-This is a beta that changes your Mac's disk. Please read this first.
+Installing changes your Mac's disk. Please read this first.
 
-- **Only the 15-inch MacBook Air with M2 (2023) is supported.** The app won't install on any other Mac.
+- **Two Macs are supported:** the 15-inch MacBook Air with M2 (2023), and, as experimental, the 13-inch MacBook Air with M1 (2020). The app won't install on any other Mac.
+- **On the M1, one USB-C port only charges.** While Android runs, use the port closest to the hinge for everything else.
 - **Back up your Mac.** Installing makes macOS's part of the disk smaller. Your files stay, but have a backup before you change a disk.
 - **You choose the size once.** Android gets at least 32 GB, and the size can't be changed later without installing again.
 - **Android's screen lock is weaker than your Mac's.** It isn't backed by a security chip here. Android's data is encrypted, but don't rely on it for sensitive accounts.
@@ -89,6 +93,8 @@ You do this part once. Apple lets a new system start only after the Mac's owner 
 
 <p align="center"><img src="docs/images/install/6d-recovery-done.png" width="560" alt="Drawing: the window says “Installation complete!”"></p>
 
+If the Mac starts by itself (this can happen with a monitor or a USB-C hub connected), or keeps restarting, nothing is broken and you don't have to install again: Android's startup volume isn't finished yet, so it can't start on its own. Hold the power button for 10 seconds until the Mac is off, then go on with step 5.
+
 If the text window says that the Mac did not start in the right mode, press Return, let it shut down, and repeat steps 5 to 8. The button has to be held in one go.
 
 ### Start Android
@@ -108,7 +114,14 @@ The downloads are deleted once Android is installed. Updates don't need them: wh
 - **To open Android,** once it is finished in Startup Options, choose **Restart to Android…** in the app. This is for one start only: the one after that opens macOS again. Or hold the power button while the Mac starts, and choose **InquilineOS**.
 - **To go back to macOS,** shut Android down and press the power button.
 - **To update,** open the app. New versions of the app carry new Mac drivers for Android, and **Update…** writes them. Your Android apps and data stay.
-- **To remove it,** choose **Remove…**. Android and all its data are deleted, and the space goes back to macOS.
+- **To remove it,** choose **Remove…** in the app. Android and all its data are deleted, and the space goes back to macOS. Never remove it any other way: see [Remove Android](#remove-android).
+
+### Remove Android
+
+> [!CAUTION]
+> **Remove Android only with Remove… in the app.** Don't use Disk Utility or Terminal for it: Android has several parts on the Mac's internal disk, right next to macOS. Erasing the wrong one, or the whole disk, **deletes macOS and all your files**.
+>
+> If you already deleted the app, don't touch the disk. Download the app again, open it, and choose **Remove…**.
 
 ## What works
 
@@ -118,6 +131,7 @@ The downloads are deleted once Android is installed. Updates don't need them: wh
 | Graphics | Works on the Mac's GPU, with Vulkan and OpenGL ES |
 | Keyboard, its backlight, trackpad | Works |
 | Wi-Fi, Bluetooth | Works |
+| Bluetooth headphones | Sound works; their microphone doesn't yet, so the Mac's own is used |
 | Speakers, headphone jack, microphone | Works |
 | Battery level, charge limit | Works |
 | Automatic brightness | Works |
@@ -125,7 +139,7 @@ The downloads are deleted once Android is installed. Updates don't need them: wh
 | Video | Decoded by the processor, not by the video hardware |
 | Camera | Works |
 | Motion sensor | Doesn't work yet |
-| External displays | Not tested yet |
+| External displays | Work over USB-C, one at a time, without sound. M2: either port. M1: the port closest to the hinge |
 
 Found a problem? Please [open an issue](https://github.com/inquiline-app/inquiline-native/issues).
 

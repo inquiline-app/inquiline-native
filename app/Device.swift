@@ -4,6 +4,7 @@ import Foundation
 /// kernel, device tree and hardware support have been tested are listed.
 enum Device {
     static let supported: [String: String] = [
+        "MacBookAir10,1": "MacBook Air (M1, 2020)",
         "Mac14,15": "MacBook Air (15-inch, M2, 2023)",
     ]
 

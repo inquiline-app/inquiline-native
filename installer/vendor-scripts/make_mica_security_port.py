@@ -85,7 +85,15 @@ if '--venus' in sys.argv:
 # internal keyboard at it, by its name (the trackpad shares its 05ac:0356 ids); Android then drives it with the
 # brightness keys, dims it when idle, and shows it in its settings like on any laptop.
 m=metadata(raw,'/usr/idc/Elan_Touchpad.idc',off)
-add('usr/idc/Apple_MTP_keyboard.idc',b'# Apple MTP keyboard (MacBook internal)\ndevice.additionalSysfsLedsNode = /sys/class/leds/white:kbd_backlight\n',m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
+# The M1 Air's keyboard sits on SPI and has another name.
+KBD={'j415':'Apple MTP keyboard','j313':'Apple SPI Keyboard'}[os.environ.get('INQ_DEVICE','j415')]
+add('usr/idc/'+KBD.replace(' ','_')+'.idc',b'# '+KBD.encode()+b' (MacBook internal)\ndevice.additionalSysfsLedsNode = /sys/class/leds/white:kbd_backlight\n',m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
+# The trackpad reports how hard a finger presses, in grams. Android's gesture library takes that number for the size
+# of the contact and calls anything over 200 a palm, whose movement it ignores until the finger is lifted: a click
+# held a little firmly (300-400 g) could not drag a window. Tell palms by the size of the contact instead, with
+# libinput's limit for these trackpads (AttrPalmSizeThreshold 1600, in the driver's units, 98 per mm).
+TPAD={'j415':'Apple MTP multi-touch','j313':'Apple SPI Trackpad'}[os.environ.get('INQ_DEVICE','j415')]
+add('usr/idc/'+TPAD.replace(' ','_')+'.idc',b'# '+TPAD.encode()+b' (MacBook internal)\ngestureProp.Palm_Pressure = 100000\ngestureProp.Palm_Width = 16.3\ngestureProp.Multiple_Palm_Width = 16.3\n',m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
 # Android's input service runs as system; give it the LED's brightness file the way AOSP's
 # ueventd.rc does for the LEDs of other keyboards.
 # Accelerometer and gyroscope (AOP, IIO buffer): the sensors HAL runs as system, reads the
@@ -94,15 +102,21 @@ MOTION=b'\n# Motion sensors (IIO)\n/dev/iio:device* 0660 system system\n'
 for s_,k_ in ((b'accel',b'accel'),(b'gyro',b'anglvel')):
  for a_ in [b'sampling_frequency',b'buffer/enable',b'scan_elements/in_timestamp_en']+[b'scan_elements/in_'+k_+b'_'+x+b'_en' for x in (b'x',b'y',b'z')]:
   MOTION+=b'/sys/devices/platform/soc/24ac00000.aop/'+s_+b'*/iio:device* '+a_+b' 0664 system system\n'
+if os.environ.get('INQ_DEVICE','j415')=='j313':
+ # The M1 has no motion sensors Android could use: do not announce any.
+ for s_ in ('accelerometer','gyroscope'):
+  removed.append(f'etc/permissions/android.hardware.sensor.{s_}.xml')
+ n='etc/permissions/features.xml';b=files[n][0] if n in files else original(n);m=metadata(raw,'/'+n,off)
+ l=b'  <feature name="android.hardware.sensor.gyroscope"/>\n';assert b.count(l)==1
+ add(n,b.replace(l,b''),m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
 n='etc/ueventd.rc';m=metadata(raw,'/'+n,off)
 add(n,original(n)+b'\n# MacBook keyboard backlight (pwm-leds)\n/sys/devices/platform/led-controller/leds/* brightness 0664 system system\n\n# Cameras (V4L2)\n/dev/video* 0660 system camera\n'+MOTION,m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
 if '--quiet-absent-hardware' in sys.argv:
- # The VM has no TPM or Trusty. Left alone, init restarts these services (and dumps a
- # tombstone) every 5 seconds. Disable them before they first start. (A stop-on-restart
+ # The VM has no TPM. Left alone, init restarts this service (and dumps a
+ # tombstone) every 5 seconds. Disable it before it first starts. (A stop-on-restart
  # trigger does not work for the TPM daemon: a vendor script cannot watch its init.svc property.)
  add('etc/init/vm-absent-hardware.rc',b'''on early-init
     stop android.system.desktop.security.gscd
-    stop vendor.secretkeeper.trusty
 
 # gscutil.rc (system) waits up to 10 s for the ChromeOS security chip (/dev/tpm0) at
 # post-fs, on every boot. A Mac has no such chip. Point the path at /dev/null for that
@@ -119,7 +133,11 @@ on post-fs-data
  # servicemanager and apps never see them. Wi-Fi, Bluetooth, audio, camera and Trusty stay.
  # The touchpad inhibitor (off while the lid is closed) knows only ChromeOS device names and would
  # look for them once a second forever; a Mac sleeps when its lid closes.
+ # Secretkeeper stores virtual machines' secrets in the security chip's own system (Trusty). There is
+ # none here, and stopping the service is not enough: while it is declared, Android's VM manager asks
+ # for it, init starts it again and it aborts. Undeclared, the VM manager does without it.
  for n in ['etc/init/hlosminkdaemon.rc','bin/hlosminkdaemon',
+           'etc/init/android.hardware.security.secretkeeper.trusty.desktop.rc','bin/hw/android.hardware.security.secretkeeper.trusty','etc/vintf/manifest/android.hardware.security.secretkeeper.trusty.xml',
            'etc/init/touchpad-inhibitor-service.rc','bin/hw/touchpad-inhibitor',
            'etc/init/vendor.qti.tftp.rc','bin/tftp_server',
            'etc/init/init.qlm-service.rc','bin/qlm-service',
@@ -140,8 +158,23 @@ on post-fs-data
            'firmware/ap-ec-fw.zip','firmware/kiwi','firmware/wigig.ini',
            'firmware/gen70500_gmu.bin','firmware/gen70500_sqe.fw','firmware/gen70500_zap.mbn',
            # Chromebook firmware updater (EC/AP flash tools): must never run on a Mac.
-           'etc/init/fwupd.rc','bin/fwupd-binder','bin/fwupd_blocking_update','bin/fwupdmgr']:
+           'etc/init/fwupd.rc','bin/fwupd-binder','bin/fwupd_blocking_update','bin/fwupdmgr',
+           # Qualcomm: copy protection keys (QTEE), graphics memory counters (kgsl), modem storage,
+           # Wi-Fi firmware log, IPC security, UFS storage checks.
+           'etc/init/hdcp-provisioning-service.rc','bin/hdcp-provisioning-service',
+           'etc/init/memtrack_qti.rc','bin/hw/vendor.qti.hardware.memtrack-service','etc/vintf/manifest/memtrack_qti.xml',
+           'etc/init/vendor.qti.rmt_storage_qmaa.rc','bin/rmt_storage',
+           'bin/cnss_diag','bin/irsc_util',
+           'etc/init/hw/init.qti.ufs.rc','bin/init.qti.ufs.debug.sh',
+           # Chromebook firmware: writes a boot counter into the firmware's own storage.
+           'etc/init/desktop_kernel_max_rollforward_boot.rc']:
   removed.append(n)
+ # Started by Qualcomm's main init file: its test scripts, and the driver of a 60 GHz Wi-Fi card.
+ n='etc/init/hw/init.qcom.rc';b=original(n);m=metadata(raw,'/'+n,off)
+ for old in (b'import /vendor/etc/init/hw/init.qti.ufs.rc\n',b'    start qti-testscripts\n',b'    # Load WIGIG platform driver\n    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -a -d /vendor/lib/modules msm_11ad_proxy\n'):
+  assert b.count(old)==1,old
+  b=b.replace(old,b'')
+ add(n,b,m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
  # These live in shared Qualcomm or system init files; keep them from ever starting.
  add('etc/init/macbook-absent-hardware.rc',b'''on early-init
     stop cnss-daemon
@@ -161,7 +194,7 @@ on property:sys.boot_completed=1
 # calibration, aop-als-cal.bin) is there, so that first probe fails. Probe it again as soon
 # as init starts (/vendor is mounted by then), before the sensors HAL looks for it.
 on early-init
-    write /sys/bus/platform/drivers/iio_aop_als/bind als.1.auto
+    write /sys/bus/platform/drivers/iio_aop_als/bind als
 
 # Battery level: Google's health HAL rescales it the ChromeOS way (4..97 % of the real charge
 # shown as 0..100 %). A negative minimum turns that off, so Android shows the level the Mac's
@@ -170,6 +203,10 @@ on early-init
 on boot
     setprop vendor.cros_ec.display_soc.min_real_pct -1
 ''','vendor_configs_file')
+# Wi-Fi: the image's library asks for link statistics with Qualcomm's own driver commands. Ours answers
+# those calls from the Mac's driver and passes everything else on (device/inquiline/j415/wifi).
+n='lib64/libwifi-hal.so';m=metadata(raw,'/'+n,off)
+add(n,(GUEST/'wifi'/'libwifi-hal.so').read_bytes(),m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)
 if '--host-control' in sys.argv:
  # Fixed-verb control channel (power off, paste, density) read from the serial console.
  add('bin/vm-host-control.sh',(R/'scripts/guest_host_control.sh').read_bytes(),'vendor_shell_exec',0o755)

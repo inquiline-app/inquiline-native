@@ -120,7 +120,7 @@ def run(target, userdata_bytes, state_path, download=True, src=None, opts=None):
         if "boot" not in state:
             o, e = opts or {}, engine()
             state["boot"] = boot.run(state, o.get("kit") or e / "kit", o.get("tools") or e / "bin", o["apple_dir"],
-                                     o["vendorfw"], list(assemble.DEVICES[o["device_class"]].values()),
+                                     o["vendorfw"], o["device_class"],
                                      owner=o.get("owner"), password=o.get("password"))
             json.dump(state, open(state_path, "w"), indent=1)
         o = opts or {}

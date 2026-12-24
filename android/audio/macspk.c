@@ -1,12 +1,18 @@
 /*
- * libmacspk.so: tinyalsa PCM plugin for the built-in speakers of the MacBook Air 15" M2 (J415).
+ * libmacspk.so: tinyalsa PCM plugin for the built-in speakers of the MacBook Air.
  *
- * The six speaker amps (2 tweeters, 4 woofers) sit on the macaudio "Secondary" front end
- * (card 0, device 1, 6 channels). They need a crossover and correction, which Asahi Linux
- * does in PipeWire with asahi-audio. This plugin does the same in the audio HAL process:
- * stereo 48 kHz in, asahi-audio's FIR correction per driver, the woofer band compressor and
- * limiter, and the six channels out in asahi-audio's order (LW1 RW1 LT RT LW2 RW2).
+ * The speaker amps sit on the macaudio "Secondary" front end (macaudio, device 1). They need
+ * correction (and a crossover where there are tweeters), which Asahi Linux does in PipeWire
+ * with asahi-audio. This plugin does the same in the audio HAL process: stereo 48 kHz in,
+ * asahi-audio's FIR correction per driver, the band compressor and limiter, and the model's
+ * own channels out in asahi-audio's order:
+ *   J415 (15" M2)  6 channels: LW1 RW1 LT RT LW2 RW2
+ *   J313 (13" M1)  2 channels: L R, one full-range driver per side
  * Speaker safety stays with the kernel volume lock and speakersafetyd.
+ *
+ * Each model needs its own measured correction (struct model below). On a Mac without one the
+ * plugin never opens the speakers: it takes the sound and drops it at normal speed, so apps
+ * keep playing.
  */
 #define LOG_TAG "macspk"
 #include <errno.h>
@@ -20,24 +26,39 @@
 #include <time.h>
 #include <android/log.h>
 #include <sound/asound.h>
+#include <tinyalsa/mac_card.h>
 #include <tinyalsa/asoundlib.h>
 #include <tinyalsa/plugin.h>
 
+#include "ir_j313.h"
 #include "ir_j415.h"
 
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define HW_CARD 0
+#define HW_CARD MAC_CARD /* found by name, see mac_card.h */
 #define HW_DEVICE 1
-#define OUT_CH 6
+#define MAX_CH 6
 #define RATE 48000
 #define N 256            /* block size; also the plugin's fixed extra latency */
 #define FFTN (2 * N)
 #define NBINS (N + 1)
 #define LOOKAHEAD 240    /* 5 ms, as asahi-audio's compressors */
-#define PW ((int)((sizeof(ir_woofer) / sizeof(float) + N - 1) / N))
-#define PT ((int)((sizeof(ir_tweeter) / sizeof(float) + N - 1) / N))
+#define LEN(a) ((int)(sizeof(a) / sizeof(float)))
+
+/* The Macs whose speakers we drive. The sound card is named after the model. */
+struct model {
+    const char *id;
+    int channels;
+    const float *ir_main; int len_main;   /* woofers, or the full-range drivers */
+    const float *ir_tw; int len_tw;       /* tweeters; none: 0 */
+};
+static const struct model models[] = {
+    { "J415", 6, ir_woofer, LEN(ir_woofer), ir_tweeter, LEN(ir_tweeter) },
+    { "J313", 2, ir_j313, LEN(ir_j313), NULL, 0 },
+};
+static const struct model *model;   /* this Mac, or NULL */
+static int PW, PT;                  /* its filter lengths in blocks */
 
 /* ---------- FFT (radix-2, complex, in place) ---------- */
 typedef struct { float re, im; } cpx;
@@ -161,10 +182,10 @@ struct macspk {
     uint64_t appl;              /* frames the HAL has written */
     struct timespec last_ts;
     uint64_t last_hw;
-    /* block FIFOs: input (stereo float) and output (6ch s16) */
+    /* block FIFOs: input (stereo float) and output (s16) */
     float in_fifo[N][2];
     int in_fill;
-    int16_t *out_fifo;          /* ring of 2N frames x 6 */
+    int16_t *out_fifo;          /* ring of 2N frames */
     int out_rd, out_count;
     int16_t *xfer;              /* scratch for hw writes */
     size_t xfer_frames;
@@ -172,6 +193,10 @@ struct macspk {
     struct biquad lp[2][2], hp[2][2];
     struct comp band, lim;
     struct delay d_low[2], d_high[2], d_lim[2], d_tw1[2], d_tw2[2];
+    /* a Mac whose speakers we do not drive */
+    int mute, mute_run;
+    uint64_t mute_base;
+    int64_t mute_t0;
 };
 
 static void dsp_reset(struct macspk *m) {
@@ -189,7 +214,7 @@ static void dsp_reset(struct macspk *m) {
     comp_set(&m->lim, 1.0, 15.0, 0.5, 1.0, 100.0);
     m->in_fill = 0;
     /* N frames of silence ahead of the first block: a fixed N-frame latency */
-    memset(m->out_fifo, 0, (size_t)2 * N * OUT_CH * sizeof(int16_t));
+    memset(m->out_fifo, 0, (size_t)2 * N * MAX_CH * sizeof(int16_t));
     m->out_rd = 0; m->out_count = N;
 }
 
@@ -202,6 +227,7 @@ static inline int16_t to_s16(float v) {
 
 /* Convolve one N-frame block of both inputs; outputs woofer and tweeter signals. */
 static void process_block(struct macspk *m) {
+    const int ch = model->channels;
     float wo[2][N], tw_[2][N];
     cpx X[FFTN], Y[FFTN];
     for (int c = 0; c < 2; c++) {
@@ -211,7 +237,7 @@ static void process_block(struct macspk *m) {
         fft(X, 0);
         ci->head = (ci->head + PW - 1) % PW;
         memcpy(&ci->fdl[ci->head * NBINS], X, NBINS * sizeof(cpx));
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; pass < (PT ? 2 : 1); pass++) {
             const cpx *H = pass ? Ht : Hw;
             int parts = pass ? PT : PW;
             for (int k = 0; k < NBINS; k++) { Y[k].re = 0; Y[k].im = 0; }
@@ -240,14 +266,66 @@ static void process_block(struct macspk *m) {
         for (int c = 0; c < 2; c++) s[c] = dly(&m->d_low[c], low[c]) * g1 + dly(&m->d_high[c], high[c]);
         float g2 = comp_gain(&m->lim, fmaxf(fabsf(s[0]), fabsf(s[1])));
         float lw = dly(&m->d_lim[0], s[0]) * g2, rw = dly(&m->d_lim[1], s[1]) * g2;
+        int16_t *o = &m->out_fifo[(size_t)w * ch];
+        o[0] = to_s16(lw); o[1] = to_s16(rw);
+        w = (w + 1) % (2 * N);
+        if (!PT) continue;
         float lt = dly(&m->d_tw2[0], dly(&m->d_tw1[0], tw_[0][i]));
         float rt = dly(&m->d_tw2[1], dly(&m->d_tw1[1], tw_[1][i]));
-        int16_t *o = &m->out_fifo[(size_t)w * OUT_CH];
-        o[0] = to_s16(lw); o[1] = to_s16(rw); o[2] = to_s16(lt);
-        o[3] = to_s16(rt); o[4] = o[0]; o[5] = o[1];
-        w = (w + 1) % (2 * N);
+        o[2] = to_s16(lt); o[3] = to_s16(rt); o[4] = o[0]; o[5] = o[1];
     }
     m->out_count += N;
+}
+
+/* Find this Mac's model once, and prepare its filters. */
+static void find_model(void) {
+    if (model) return;
+    struct mixer *mx = mixer_open(HW_CARD);
+    if (!mx) return;
+    const char *name = mixer_get_name(mx);
+    for (size_t i = 0; name && i < sizeof(models) / sizeof(models[0]); i++) {
+        const struct model *t = &models[i];
+        if (!strstr(name, t->id)) continue;
+        PW = (t->len_main + N - 1) / N;
+        PT = (t->len_tw + N - 1) / N;
+        fft_init();
+        Hw = make_filter(t->ir_main, t->len_main, PW);
+        if (PT) Ht = make_filter(t->ir_tw, t->len_tw, PT);
+        model = t;
+        break;
+    }
+    mixer_close(mx);
+}
+
+/* ---------- no speakers: a clock that uses up the sound ---------- */
+static int64_t now_ns(struct timespec *ts) {
+    clock_gettime(CLOCK_MONOTONIC, ts);
+    return ts->tv_sec * 1000000000LL + ts->tv_nsec;
+}
+
+static uint64_t mute_pos(struct macspk *m) {
+    int64_t t = now_ns(&m->last_ts);
+    if (!m->mute_run) return m->appl;
+    uint64_t pos = m->mute_base + (uint64_t)((t - m->mute_t0) / 1000 * RATE / 1000000);
+    if (pos >= m->appl) { pos = m->appl; m->mute_run = 0; } /* all played: the clock waits for more */
+    return pos;
+}
+
+static void mute_sleep(uint64_t frames) {
+    int64_t ns = (int64_t)(frames * 1000000000ULL / RATE) + 1;
+    struct timespec d = { ns / 1000000000LL, ns % 1000000000LL };
+    nanosleep(&d, NULL);
+}
+
+static void mute_write(struct macspk *m, uint64_t frames) {
+    uint64_t left = frames;
+    while (left) {
+        uint64_t pos = mute_pos(m), room = m->buffer_size - (m->appl - pos);
+        if (!room) { mute_sleep(m->period_size); continue; }
+        uint64_t n = left < room ? left : room;
+        if (!m->mute_run) { m->mute_base = m->appl; m->mute_t0 = now_ns(&m->last_ts); m->mute_run = 1; }
+        m->appl += n; left -= n;
+    }
 }
 
 static void set_mixer(void) {
@@ -263,11 +341,7 @@ static void set_mixer(void) {
 static int mp_open(struct pcm_plugin **plugin, unsigned int card, unsigned int device,
                    unsigned int flags) {
     if (flags & PCM_IN) return -EINVAL;
-    fft_init();
-    if (!Hw) {
-        Hw = make_filter(ir_woofer, sizeof(ir_woofer) / sizeof(float), PW);
-        Ht = make_filter(ir_tweeter, sizeof(ir_tweeter) / sizeof(float), PT);
-    }
+    find_model();
     struct macspk *m = calloc(1, sizeof(*m));
     if (!m) return -ENOMEM;
     m->con.access = (1ULL << SNDRV_PCM_ACCESS_RW_INTERLEAVED) | (1ULL << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED);
@@ -281,7 +355,7 @@ static int mp_open(struct pcm_plugin **plugin, unsigned int card, unsigned int d
     m->plugin.constraints = &m->con;
     m->plugin.priv = m;
     for (int c = 0; c < 2; c++) m->cin[c].fdl = calloc((size_t)PW * NBINS, sizeof(cpx));
-    m->out_fifo = calloc((size_t)2 * N * OUT_CH, sizeof(int16_t));
+    m->out_fifo = calloc((size_t)2 * N * MAX_CH, sizeof(int16_t));
     dsp_reset(m);
     *plugin = &m->plugin;
     return 0;
@@ -305,13 +379,15 @@ static int mp_hw_params(struct pcm_plugin *plugin, struct snd_pcm_hw_params *par
     m->period_count = interval(params, SNDRV_PCM_HW_PARAM_PERIODS);
     m->buffer_size = m->period_size * m->period_count;
     if (m->hw) { pcm_close(m->hw); m->hw = NULL; }
+    m->mute = !model;
+    if (m->mute) { ALOGI("no speaker processing for this Mac: speakers stay off"); return 0; }
     set_mixer();
     struct pcm_config cfg = {
-        .channels = OUT_CH, .rate = RATE, .period_size = m->period_size,
+        .channels = model->channels, .rate = RATE, .period_size = m->period_size,
         .period_count = m->period_count, .format = PCM_FORMAT_S16_LE,
         .start_threshold = m->period_size, .stop_threshold = m->buffer_size,
     };
-    m->hw = pcm_open(HW_CARD, HW_DEVICE, PCM_OUT | PCM_MONOTONIC, &cfg);
+    m->hw = pcm_open(HW_CARD, HW_DEVICE, PCM_OUT | PCM_MONOTONIC | PCM_FORCE_HW, &cfg);
     if (!pcm_is_ready(m->hw)) {
         ALOGE("cannot open speakers (card %d device %d): %s", HW_CARD, HW_DEVICE, pcm_get_error(m->hw));
         pcm_close(m->hw); m->hw = NULL;
@@ -319,8 +395,9 @@ static int mp_hw_params(struct pcm_plugin *plugin, struct snd_pcm_hw_params *par
     }
     free(m->xfer);
     m->xfer_frames = m->buffer_size;
-    m->xfer = malloc(m->xfer_frames * OUT_CH * sizeof(int16_t));
-    ALOGI("speakers open: period %u x %u", m->period_size, m->period_count);
+    m->xfer = malloc(m->xfer_frames * model->channels * sizeof(int16_t));
+    ALOGI("speakers open: %s, %d channels, period %u x %u", model->id, model->channels,
+          m->period_size, m->period_count);
     return 0;
 }
 
@@ -331,7 +408,7 @@ static int mp_sw_params(struct pcm_plugin *plugin, struct snd_pcm_sw_params *par
 
 static int mp_sync_ptr(struct pcm_plugin *plugin, struct snd_pcm_sync_ptr *sp) {
     struct macspk *m = plugin->priv;
-    uint64_t hw = m->last_hw;
+    uint64_t hw = m->mute ? mute_pos(m) : m->last_hw;
     if (m->hw && m->appl) {
         unsigned int avail; struct timespec ts;
         if (pcm_get_htimestamp(m->hw, &avail, &ts) == 0) {
@@ -354,7 +431,9 @@ static int mp_writei(struct pcm_plugin *plugin, struct snd_xferi *x) {
     struct macspk *m = plugin->priv;
     const int16_t *in = x->buf;
     snd_pcm_uframes_t done = 0;
+    if (m->mute) { mute_write(m, x->frames); x->result = x->frames; return 0; }
     if (!m->hw) return -ENODEV;
+    const int ch = model->channels;
     while (done < x->frames) {
         size_t chunk = x->frames - done;
         if (chunk > m->xfer_frames) chunk = m->xfer_frames;
@@ -363,7 +442,7 @@ static int mp_writei(struct pcm_plugin *plugin, struct snd_xferi *x) {
             m->in_fifo[m->in_fill][0] = in[2 * (done + i)] / 32768.0f;
             m->in_fifo[m->in_fill][1] = in[2 * (done + i) + 1] / 32768.0f;
             if (++m->in_fill == N) { process_block(m); m->in_fill = 0; }
-            memcpy(&m->xfer[i * OUT_CH], &m->out_fifo[(size_t)m->out_rd * OUT_CH], OUT_CH * sizeof(int16_t));
+            memcpy(&m->xfer[i * ch], &m->out_fifo[(size_t)m->out_rd * ch], ch * sizeof(int16_t));
             m->out_rd = (m->out_rd + 1) % (2 * N);
             m->out_count--;
         }
@@ -399,6 +478,7 @@ static int mp_start(struct pcm_plugin *plugin) {
 
 static int mp_drain(struct pcm_plugin *plugin) {
     struct macspk *m = plugin->priv;
+    if (m->mute) { uint64_t pos = mute_pos(m); if (m->appl > pos) mute_sleep(m->appl - pos); }
     if (m->hw) pcm_drain(m->hw);
     return 0;
 }
@@ -407,7 +487,7 @@ static int mp_drop(struct pcm_plugin *plugin) {
     struct macspk *m = plugin->priv;
     if (m->hw) pcm_stop(m->hw);
     dsp_reset(m);
-    m->appl = 0; m->last_hw = 0;
+    m->appl = 0; m->last_hw = 0; m->mute_run = 0;
     return 0;
 }
 
@@ -435,6 +515,16 @@ static int mp_munmap(struct pcm_plugin *plugin, void *addr, size_t length) {
 
 static int mp_poll(struct pcm_plugin *plugin, struct pollfd *pfd, nfds_t nfds, int timeout) {
     struct macspk *m = plugin->priv;
+    if (m->mute) {
+        uint64_t queued = m->appl - mute_pos(m), low = m->buffer_size - m->period_size;
+        if (queued > low) {
+            uint64_t want = queued - low, most = timeout < 0 ? want : (uint64_t)timeout * RATE / 1000;
+            mute_sleep(want < most ? want : most);
+            if (want > most) return 0;
+        }
+        if (nfds) pfd[0].revents = POLLOUT;
+        return 1;
+    }
     if (!m->hw) return -ENODEV;
     int r = pcm_wait(m->hw, timeout);
     if (r > 0 && nfds) pfd[0].revents = POLLOUT;
