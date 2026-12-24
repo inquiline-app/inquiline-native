@@ -134,7 +134,6 @@ The downloads are deleted once Android is installed. Updates don't need them: wh
 | Touch ID | Can't work: Apple keeps it for macOS |
 | Video | Decoded by the processor, not by the video hardware |
 | Camera | Works |
-| Motion sensor | Doesn't work yet |
 | External displays | Work over USB-C, one at a time, without sound. M2: either port. M1: the port closest to the hinge |
 
 Found a problem? Please [open an issue](https://github.com/inquiline-app/inquiline-native/issues).
