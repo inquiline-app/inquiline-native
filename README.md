@@ -29,7 +29,7 @@ If you want Android apps in windows on your Mac desktop, that's [Inquiline](http
 
 Installing changes your Mac's disk. Please read this first.
 
-- **Two Macs are supported:** the 15-inch MacBook Air with M2 (2023), and, as experimental, the 13-inch MacBook Air with M1 (2020). The app won't install on any other Mac.
+- **Two Macs are supported:** the 15-inch MacBook Air with M2 (2023) and the 13-inch MacBook Air with M1 (2020). The app won't install on any other Mac.
 - **On the M1, one USB-C port only charges.** While Android runs, use the port closest to the hinge for everything else.
 - **Back up your Mac.** Installing makes macOS's part of the disk smaller. Your files stay, but have a backup before you change a disk.
 - **You choose the size once.** Android gets at least 32 GB, and the size can't be changed later without installing again.
