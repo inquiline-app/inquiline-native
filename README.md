@@ -42,7 +42,7 @@ You need macOS 15 or later, an administrator's password, and an internet connect
 
 ### On macOS
 
-**1. Get the app.** Download the disk image from [Releases](https://github.com/inquiline-app/inquiline-native/releases), drag **Inquiline Native** onto the Applications folder, and open it.
+**1. Get the app.** Download the disk image from [Releases](https://github.com/inquiline-app/inquiline-native/releases), drag **Inquiline Native** onto the Applications folder, and open it. With [Homebrew](https://brew.sh), use `brew install --cask inquiline-app/tap/inquiline-native` instead.
 
 **2. Choose Install.** The app checks your Mac and downloads its startup files from Apple. Nothing on the disk changes yet.
 
