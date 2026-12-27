@@ -13,7 +13,7 @@
 
 <p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
 
-<p align="center"><img src="docs/images/android-on-macs.png" width="820" alt="Android 17's desktop on an iMac, a MacBook and a screen connected to a Mac mini"></p>
+<p align="center"><img src="docs/images/android-on-mac.png" width="820" alt="Android 17's desktop running on a MacBook Air: wallpaper, a calendar widget, app folders and the taskbar"></p>
 
 Inquiline Native puts Google's desktop Android on your Mac's disk, beside macOS. It starts on the Mac's own hardware, with no virtual machine in between.
 
