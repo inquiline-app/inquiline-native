@@ -7,7 +7,7 @@ user's Mac never stores the 7.6 GB zip or the 18 GB raw image. A dropped connect
 resumes with an HTTP Range request into the same inflater.
 """
 import hashlib, struct, time, urllib.request, zlib
-from . import events
+from . import events, net
 
 CHUNK = 1 << 20
 
@@ -16,7 +16,7 @@ class HttpSource:
         self.url, self.size, self.pos, self.resp = url, size, 0, None
     def _open(self):
         req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-", "User-Agent": "inquiline-native"})
-        self.resp = urllib.request.urlopen(req, timeout=60)
+        self.resp = net.urlopen(req, timeout=60)
         if self.pos and self.resp.status != 206:
             raise IOError("server ignored Range request")
     def read(self, n):

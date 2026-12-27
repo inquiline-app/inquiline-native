@@ -1,0 +1,4243 @@
+diff --git a/macOS/Package.swift b/macOS/Package.swift
+index 6ec08d7..b8e6075 100644
+--- a/macOS/Package.swift
++++ b/macOS/Package.swift
+@@ -16,6 +16,34 @@ let omarchySettings: [SwiftSetting] =
+     || ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "omarchy"
+   ? [.define("AURORA_ENABLE_OMARCHY")] : []
+ 
++/// Android is offered only by Inquiline Native.
++let androidSettings: [SwiftSetting] =
++  ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "inquiline"
++  ? [.define("AURORA_ENABLE_ANDROID")] : []
++
++/// Inquiline Native's own window over the same installer. It uses Sparkle for
++/// its updates: `SPARKLE_DIR` is the directory with Sparkle.framework.
++let inquilineTargets: [Target] =
++  ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "inquiline"
++  ? [
++    .executableTarget(
++      name: "InquilineNative",
++      dependencies: [
++        "AuroraAppleInstallerTrustCore", "AuroraInstallerUXCore", "RecoveryAccountCore",
++      ],
++      path: "Sources/InquilineNative",
++      swiftSettings: [
++        .unsafeFlags(["-F", ProcessInfo.processInfo.environment["SPARKLE_DIR"] ?? "."])
++      ],
++      linkerSettings: [
++        .unsafeFlags([
++          "-F", ProcessInfo.processInfo.environment["SPARKLE_DIR"] ?? ".",
++          "-framework", "Sparkle", "-Xlinker", "-rpath", "-Xlinker",
++          "@executable_path/../Frameworks",
++        ])
++      ])
++  ] : []
++
+ /// Which front end the app builds as: `AURORA_FLAVOUR=omarchy` builds the
+ /// Omarchy Mac Installer; anything else, or unset, the Aurora Installer. See
+ /// docs/making-a-flavour.md.
+@@ -65,6 +93,8 @@ let package = Package(
+       dependencies: ["AuroraFirmwareRecipeGenerator"]),
+     .target(
+       name: "AuroraFirmware", exclude: ["PROVENANCE.md", "Resources"],
++      swiftSettings: ProcessInfo.processInfo.environment["INQUILINE_TEST_KEEP"] == "1"
++        ? [.define("INQUILINE_TEST_KEEP")] : [],
+       plugins: ["AuroraFirmwareRecipePlugin"]),
+     .executableTarget(
+       name: "AuroraFirmwareCheck", dependencies: ["AuroraFirmware"],
+@@ -72,7 +102,9 @@ let package = Package(
+     .testTarget(
+       name: "AuroraFirmwareTests",
+       dependencies: ["AuroraFirmware", "NativeFirmwareFixtureSupport"],
+-      resources: [.copy("Fixtures")]),
++      resources: [.copy("Fixtures")],
++      swiftSettings: ProcessInfo.processInfo.environment["INQUILINE_TEST_KEEP"] == "1"
++        ? [.define("INQUILINE_TEST_KEEP")] : []),
+     .target(
+       name: "NativeFirmwareFixtureSupport", path: "Tests/NativeFirmwareFixtureSupport",
+       resources: [.copy("Fixtures")]),
+@@ -119,7 +151,7 @@ let package = Package(
+       name: "AuroraAppleInstallerTrustCore",
+       dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
+       path: "Sources/AuroraAppleInstaller",
+-      swiftSettings: localPayloadTestSettings + omarchySettings,
++      swiftSettings: localPayloadTestSettings + omarchySettings + androidSettings,
+       plugins: ["AuroraInstallerIdentityPlugin"]
+     ),
+     .target(
+@@ -174,5 +206,5 @@ let package = Package(
+       dependencies: ["AuroraInstallerUXCore"],
+       path: "Tests/AuroraInstallerUXCoreTests"
+     ),
+-  ]
++  ] + inquilineTargets
+ )
+diff --git a/macOS/Recovery/Package.swift b/macOS/Recovery/Package.swift
+index 32c74fb..b2543c7 100644
+--- a/macOS/Recovery/Package.swift
++++ b/macOS/Recovery/Package.swift
+@@ -8,6 +8,10 @@ precondition(["preview", "recovery"].contains(buildMode), "Unknown Recovery buil
+ 
+ // Recovery may run an older macOS than the main installer. Keep this target
+ // independent of the main application's macOS 15 requirement.
++/// `AURORA_FLAVOUR=inquiline`: Inquiline Native's plain window and its words,
++/// and macOS stays the startup disk.
++let inquiline = ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "inquiline"
++
+ let package = Package(
+   name: "AuroraRecovery",
+   platforms: [.macOS(.v13)],
+@@ -20,10 +24,11 @@ let package = Package(
+       path: "Sources",
+       swiftSettings: [
+         .define(buildMode == "recovery" ? "AURORA_STEP2_RECOVERY" : "AURORA_STEP2_PREVIEW")
+-      ]
++      ] + (inquiline ? [.define("INQUILINE")] : [])
+     ),
+     // Window-level state tests; they run the preview build's simulated flow.
+     .testTarget(
+-      name: "AuroraRecoveryUITests", dependencies: ["AuroraRecovery"], path: "Tests/UI"),
++      name: "AuroraRecoveryUITests", dependencies: ["AuroraRecovery"], path: "Tests/UI",
++      swiftSettings: inquiline ? [.define("INQUILINE")] : []),
+   ]
+ )
+diff --git a/macOS/Recovery/Sources/Design/AuroraStyle.swift b/macOS/Recovery/Sources/Design/AuroraStyle.swift
+index 182cb77..d798355 100644
+--- a/macOS/Recovery/Sources/Design/AuroraStyle.swift
++++ b/macOS/Recovery/Sources/Design/AuroraStyle.swift
+@@ -70,12 +70,25 @@ enum AuroraStyle {
+     return result
+   }
+ 
++  /// What the window says: Inquiline Native speaks of Android.
++  static func words(_ string: String) -> String {
++    #if INQUILINE
++      return [
++        ("the Aurora installer", "Inquiline Native"), ("a newer Aurora installer", "a newer version"),
++        ("Aurora Installer", "Inquiline Native"), ("Aurora will", "Inquiline Native will"),
++        ("Aurora could", "Inquiline Native could"), ("Aurora", "Android"), ("Linux", "Android"),
++      ].reduce(string) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
++    #else
++      return string
++    #endif
++  }
++
+   static func text(
+     _ string: String, _ style: AuroraDesign.TextStyle, color: NSColor,
+     alignment: NSTextAlignment = .left
+   ) -> NSAttributedString {
+     NSAttributedString(
+-      string: string, attributes: attributes(style, color: color, alignment: alignment))
++      string: words(string), attributes: attributes(style, color: color, alignment: alignment))
+   }
+ 
+   /// A wrapping label in one text style.
+@@ -83,7 +96,7 @@ enum AuroraStyle {
+     _ string: String, _ style: AuroraDesign.TextStyle, color: NSColor,
+     alignment: NSTextAlignment = .left, width: Double? = nil
+   ) -> NSTextField {
+-    let field = NSTextField(labelWithString: string)
++    let field = NSTextField(labelWithString: words(string))
+     field.font = font(style)
+     field.textColor = color
+     field.alignment = alignment
+diff --git a/macOS/Recovery/Sources/InquilineStartup.swift b/macOS/Recovery/Sources/InquilineStartup.swift
+new file mode 100644
+index 0000000..0e2198a
+--- /dev/null
++++ b/macOS/Recovery/Sources/InquilineStartup.swift
+@@ -0,0 +1,34 @@
++#if INQUILINE
++  import Foundation
++
++  extension RecoveryActions {
++    /// What the last page says about the next start.
++    enum NextStart { case android, macOS, unchanged }
++    static var nextStart = NextStart.unchanged
++
++    /// macOS stays the Mac's startup disk; only the next start opens Android.
++    /// The installation is complete either way, so a failure here is logged
++    /// and the last page says how to choose.
++    static func keepMacOS(owner: RecoveryOwner, password: String) {
++      do {
++        guard let source = try configuration.get().bootstrap?.sourceSystemUUID,
++          let device = try disk(source)["DeviceIdentifier"] as? String
++        else { throw RecoveryFailure(message: "The macOS that started setup is unknown.") }
++        try authorized(
++          "/usr/sbin/bless", ["--device", "/dev/" + device, "--setBoot", "--user", owner.username],
++          owner: owner, password: password)
++        nextStart = .macOS
++        InstallerLog.shared.append("macOS stays the startup disk.")
++        try authorized(
++          "/usr/sbin/bless",
++          ["--mount", volume.path, "--setBoot", "--nextonly", "--user", owner.username],
++          owner: owner, password: password)
++        nextStart = .android
++        InstallerLog.shared.append("The next start opens Android.")
++      } catch {
++        InstallerLog.shared.append(
++          "The startup disk could not be set: " + error.localizedDescription, level: .error)
++      }
++    }
++  }
++#endif
+diff --git a/macOS/Recovery/Sources/InstallerTheme.swift b/macOS/Recovery/Sources/InstallerTheme.swift
+index 4b832af..0ae2a39 100644
+--- a/macOS/Recovery/Sources/InstallerTheme.swift
++++ b/macOS/Recovery/Sources/InstallerTheme.swift
+@@ -3,6 +3,21 @@ import AppKit
+ /// Stage 2's names for the shared design tokens (`AuroraDesign`). Every colour
+ /// follows the window's appearance and the flavour; nothing forces dark.
+ enum AuroraTheme {
++  #if INQUILINE
++  static let window = NSColor.windowBackgroundColor
++  static let card = NSColor.windowBackgroundColor
++  static let text = NSColor.labelColor
++  static let secondaryText = NSColor.secondaryLabelColor
++  static let tertiaryText = NSColor.tertiaryLabelColor
++  static let ledeText = NSColor.secondaryLabelColor
++  static let fieldLabel = NSColor.labelColor
++  static let separator = NSColor.separatorColor
++  static let track = NSColor.separatorColor
++  static let accent = NSColor.controlAccentColor
++  static let accentText = NSColor.alternateSelectedControlTextColor
++  static let link = NSColor.linkColor
++  static let joiner = NSColor.tertiaryLabelColor
++  #else
+   static let window = AuroraStyle.color(\.background)
+   static let card = AuroraStyle.color(\.surface)
+   static let text = AuroraStyle.color(\.text)
+@@ -16,6 +31,7 @@ enum AuroraTheme {
+   static let accentText = AuroraStyle.color(\.onAccent)
+   static let link = AuroraStyle.color(\.accentText)
+   static let joiner = AuroraStyle.color(\.joiner)
++  #endif
+   /// Form hints keep the system red, as before.
+   static let danger = NSColor.systemRed
+   static let caution = NSColor.systemOrange
+diff --git a/macOS/Recovery/Sources/InstallerView.swift b/macOS/Recovery/Sources/InstallerView.swift
+index b5c570f..08f3868 100644
+--- a/macOS/Recovery/Sources/InstallerView.swift
++++ b/macOS/Recovery/Sources/InstallerView.swift
+@@ -41,6 +41,11 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+   private var startupKeyButtons: [StartupKeyOwner: NSButton] = [:]
+   /// Window → Installer Log; made the first time it is opened.
+   private(set) var logWindow: InstallerLogWindowController?
++  /// The sheet a picture is taken of; only previews set it.
++  static var captured: NSWindow?
++  #if INQUILINE && AURORA_STEP2_PREVIEW
++    static let quiet = CommandLine.arguments.contains { $0.hasPrefix("--snapshot=") }
++  #endif
+ 
+   init(model: InstallerModel) {
+     self.model = model
+@@ -65,6 +70,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+   }
+ 
+   override func loadView() {
++    #if INQUILINE
++      loadPlainView()
++    #else
+     let size = NSSize(width: AuroraDesign.Size.windowWidth, height: AuroraDesign.Size.windowHeight)
+     let root = RecoveryBackdrop(frame: NSRect(origin: .zero, size: size))
+     root.autoresizingMask = [.width, .height]
+@@ -134,6 +142,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+         equalTo: root.bottomAnchor, constant: -CGFloat(AuroraDesign.Space.xxl)),
+       footer.heightAnchor.constraint(equalToConstant: 48),
+     ])
++    #endif
+     modifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
+       [weak self] event in
+       let held = event.modifierFlags.contains(.shift)
+@@ -146,6 +155,84 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+     refresh()
+   }
+ 
++  #if INQUILINE
++    /// An assistant window as macOS makes them: the icon, a title, the text
++    /// and the buttons.
++    private func loadPlainView() {
++      let root = NSView(frame: InstallerWindow.frame)
++      view = root
++      let icon = NSImageView(image: RecoveryBrand.logo)
++      icon.setAccessibilityElement(false)
++      titleLabel.maximumNumberOfLines = 0
++      titleLabel.lineBreakMode = .byWordWrapping
++      titleLabel.preferredMaxLayoutWidth = 400
++      for part in [icon, titleLabel, content, footer] {
++        part.translatesAutoresizingMaskIntoConstraints = false
++        root.addSubview(part)
++      }
++      NSLayoutConstraint.activate([
++        icon.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
++        icon.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
++        icon.widthAnchor.constraint(equalToConstant: 64),
++        icon.heightAnchor.constraint(equalToConstant: 64),
++        titleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 26),
++        titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 16),
++        titleLabel.trailingAnchor.constraint(
++          lessThanOrEqualTo: root.trailingAnchor, constant: -20),
++        content.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10),
++        content.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
++        content.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
++        content.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -12),
++        footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
++        footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
++        footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
++        footer.heightAnchor.constraint(equalToConstant: 32),
++      ])
++    }
++
++    private var plainMessage: String {
++      switch model.stage {
++      case .welcome where updating:
++        return "This installs the new startup software. Android and your files stay as they are."
++      case .welcome where model.recoveryInterface:
++        return "This repairs Android’s startup software. Android and your files stay as they are."
++      case .welcome:
++        return
++          "This is the last step. Your Mac asks for your macOS password to allow Android to start. macOS and its security settings stay as they are."
++      case .complete:
++        let choose =
++          "Hold the power button while the Mac starts to choose “" + DestinationVolume.name
++          + "” or macOS."
++        switch RecoveryActions.nextStart {
++        case .android:
++          return "Restart to open Android. After that, the Mac starts in macOS as before.\n\n" + choose
++        case .macOS: return "The Mac starts in macOS as before.\n\n" + choose
++        case .unchanged: return choose
++        }
++      default: return ""
++      }
++    }
++
++    private func buildPlain() {
++      let text = NSTextField(wrappingLabelWithString: plainMessage)
++      text.preferredMaxLayoutWidth = 400
++      text.isSelectable = false
++      let stack = column(spacing: 10)
++      stack.addArrangedSubview(text)
++      if model.stage == .installing {
++        text.stringValue = ""
++        text.textColor = .secondaryLabelColor
++        operationLabel = text
++        let progress = RecoveryProgressBar()
++        progress.setAccessibilityLabel("Progress")
++        stack.insertArrangedSubview(progress, at: 0)
++        progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
++        progressBar = progress
++      }
++      place(stack)
++    }
++  #endif
++
+   private func refresh() {
+     if !Thread.isMainThread {
+       DispatchQueue.main.async { [weak self] in self?.refresh() }
+@@ -156,8 +243,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+       renderedStage = model.stage
+       buildStage()
+     }
+-    titleLabel.attributedStringValue = AuroraStyle.text(
+-      stageTitle, AuroraDesign.Typography.pageTitle, color: AuroraTheme.text)
++    #if INQUILINE
++      titleLabel.stringValue = stageTitle
++      titleLabel.font = .boldSystemFont(ofSize: 17)
++    #else
++      titleLabel.attributedStringValue = AuroraStyle.text(
++        stageTitle, AuroraDesign.Typography.pageTitle, color: AuroraTheme.text)
++    #endif
+     if let action = RecoveryPrimaryAction.resolve(primaryInputs) { primaryAction?.apply(action) }
+     progressBar?.fraction = model.progress
+     operationLabel?.stringValue = model.currentOperation + "…"
+@@ -211,6 +303,11 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+   private var stageTitle: String {
+     switch model.stage {
+     case .welcome where updating: return "Update startup software"
++    #if INQUILINE
++      case .welcome:
++        return model.recoveryInterface
++          ? "Repair Android’s startup" : "Allow Android to start"
++    #endif
+     case .welcome: return model.recoveryInterface ? "Repair startup" : "Approve " + systemName
+     case .installing where updating: return "Updating startup software"
+     case .installing:
+@@ -272,6 +369,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+       }
+     }
+ 
++    #if INQUILINE
++      titleLabel.isHidden = false
++      var size = InstallerWindow.frame.size
++      if model.stage == .account { size.height = 420 }
++      view.window?.setContentSize(size)
++      if model.stage == .account { buildAccount() } else { buildPlain() }
++      buildFooter()
++      return
++    #endif
+     switch model.stage {
+     case .welcome: buildWelcome()
+     case .installing: buildInstalling()
+@@ -437,6 +543,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+   private var doneTitle: String {
+     if model.accountNeedsAuthorization { return "Authorize recovery account" }
+     if updating { return "Update complete" }
++    #if INQUILINE
++      return "Android is ready"
++    #endif
+     return model.recoveryInterface ? "Recovery complete" : "You’re all set."
+   }
+ 
+@@ -508,12 +617,21 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+     // Actions sit at the trailing edge, as in Stage 1, with the primary last;
+     // the done page centres its one action. Each primary button keeps a
+     // spinner slot to its left; a centred one mirrors it on its right.
+-    let centred = model.stage == .complete
++    #if INQUILINE
++      let centred = false
++    #else
++      let centred = model.stage == .complete
++    #endif
+ 
+     switch model.stage {
+     case .welcome:
+       let restoring = model.recoveryInterface && !updating
+-      if restoring {
++      #if INQUILINE
++        let tools = false
++      #else
++        let tools = restoring
++      #endif
++      if tools {
+         let debug = RecoverySecondaryButton(
+           title: "Enable Debug", target: self, action: #selector(debugPressed))
+         let proxy = RecoverySecondaryButton(
+@@ -543,7 +661,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+     case .complete:
+       let restart = RecoveryPrimaryButton(
+         title: "Restart", target: self, action: #selector(restartPressed))
+-      let action = RecoveryBusyAction(button: restart)
++      let action = RecoveryBusyAction(button: restart, balanced: centred)
+       row.addArrangedSubview(action)
+       primaryAction = action
+     }
+@@ -714,10 +832,20 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+ 
+   /// Holding Shift on the completion screen offers the optional recovery account.
+   private var offersAccount: Bool {
+-    shiftHeld && model.accountOptional && model.stage == .complete
++    #if INQUILINE
++      return false
++    #else
++      return shiftHeld && model.accountOptional && model.stage == .complete
++    #endif
+   }
+ 
+   @discardableResult private func present(_ panel: RecoverySheet, focus: NSView? = nil) -> Bool {
++    #if INQUILINE && AURORA_STEP2_PREVIEW
++      if Self.quiet {
++        Self.captured = panel
++        return true
++      }
++    #endif
+     guard sheets.present(panel, on: view.window) else { return false }
+     if let focus { panel.makeFirstResponder(focus) }
+     return true
+@@ -725,7 +853,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+ 
+   private func closePanel() { sheets.close() }
+ 
+-  private func showAuthorization(repair: Bool) {
++  func showAuthorization(repair: Bool) {
+     guard view.window != nil else {
+       LaunchTrace.mark("ui.authorization.noWindow")
+       return
+@@ -736,6 +864,11 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+       model.authorizationOwner?.username
+       ?? (RecoveryActions.inRecovery ? "the volume owner" : NSUserName())
+     var explanation = "Enter password for " + owner + "."
++    #if INQUILINE
++      if !repair {
++        explanation = "Enter the macOS password of “" + owner + "” to allow this."
++      }
++    #else
+     if !repair && updating {
+       explanation +=
+         " Use the owner’s password to install the new startup software. The security of your macOS installations is unaffected."
+@@ -745,6 +878,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
+         ? " Use your existing macOS owner’s password to set up Aurora. Your macOS security settings are unaffected."
+         : " Use your Aurora installation’s credentials to adjust its security settings. The security of your macOS installations is unaffected."
+     }
++    #endif
+     let field = NSSecureTextField()
+     field.placeholderString = "Password"
+     field.setAccessibilityLabel("Password")
+diff --git a/macOS/Recovery/Sources/RecoveryActions.swift b/macOS/Recovery/Sources/RecoveryActions.swift
+index e9f30ac..5dba012 100644
+--- a/macOS/Recovery/Sources/RecoveryActions.swift
++++ b/macOS/Recovery/Sources/RecoveryActions.swift
+@@ -1050,6 +1050,16 @@ enum RecoveryActions {
+     }
+   }
+ 
++  /// Whether a restart may follow: this installation is the startup disk.
++  /// Inquiline Native leaves macOS there, so any choice may.
++  static func startsHere() throws -> Bool {
++    #if INQUILINE
++      return true
++    #else
++      return try targetIsDefaultBoot()
++    #endif
++  }
++
+   static func restartCompletedSetup() throws {
+     try recoveryOnly()
+     let record = try installed()
+@@ -1057,7 +1067,7 @@ enum RecoveryActions {
+       receipt: record,
+       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
+       verifyBundle: { try checkInstalledStage2() },
+-      isTargetDefault: targetIsDefaultBoot,
++      isTargetDefault: startsHere,
+       restart: {
+         InstallerLog.shared.append("Setup complete. Restarting now.")
+         timeRestart()
+@@ -1072,7 +1082,7 @@ enum RecoveryActions {
+     try RecoveryAccountRestart.perform(
+       receipt: record,
+       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
+-      isTargetDefault: targetIsDefaultBoot,
++      isTargetDefault: startsHere,
+       persist: {
+         try run("/sbin/mount", ["-u", "-w", volume.path])
+         try RecoveryFileTransaction.write(
+diff --git a/macOS/Recovery/Sources/RecoveryBranding.swift b/macOS/Recovery/Sources/RecoveryBranding.swift
+index 44ec743..86cf9f8 100644
+--- a/macOS/Recovery/Sources/RecoveryBranding.swift
++++ b/macOS/Recovery/Sources/RecoveryBranding.swift
+@@ -18,12 +18,19 @@ enum RecoveryBranding {
+     previewValue("--preview-appearance=").flatMap(AuroraDesign.Appearance.init(rawValue:))
+     ?? configured { $0.appearance }.flatMap(AuroraDesign.Appearance.init(rawValue:))
+ 
++  #if INQUILINE
++    static let productName = "Inquiline Native"
++  #else
+   static let productName = AuroraDesign.Copy.productName(flavour)
++  #endif
+ 
+   /// The system being installed, as people know it ("Fedora Remix"). A
+   /// chooser title such as "Aurora, based on Debian testing" reads as the
+   /// startup name, "Aurora Debian Testing", on every page. Where the person
+   /// must pick the volume itself, the pages use `DestinationVolume.name`.
++  #if INQUILINE
++    static let systemName = "Android"
++  #else
+   static let systemName: String = InstallConfiguration.systemDisplayName(
+     previewDistribution
+       ?? configured { $0.distributionName }.flatMap {
+@@ -31,6 +38,7 @@ enum RecoveryBranding {
+       }
+       ?? (flavour == .aurora
+         ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour)))
++  #endif
+ 
+   /// The channel pill, or nil on the stable channel.
+   static let channel: String? = AuroraDesign.Copy.channelLabel(
+@@ -42,6 +50,9 @@ enum RecoveryBranding {
+   /// Applies the appearance and flavour once, before any window exists.
+   static func apply() {
+     AuroraStyle.flavour = flavour
++    #if INQUILINE
++      if appearance == nil { return }  // the system's own
++    #endif
+     let name: NSAppearance.Name = appearance == .light ? .aqua : .darkAqua
+     NSApp.appearance = NSAppearance(named: name)
+   }
+diff --git a/macOS/Recovery/Sources/RecoveryChrome.swift b/macOS/Recovery/Sources/RecoveryChrome.swift
+index 0db6bb6..ad1ee0c 100644
+--- a/macOS/Recovery/Sources/RecoveryChrome.swift
++++ b/macOS/Recovery/Sources/RecoveryChrome.swift
+@@ -339,6 +339,23 @@ final class RecoveryStepBar: NSView {
+   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+ }
+ 
++#if INQUILINE
++/// The system's own progress bar.
++final class RecoveryProgressBar: NSProgressIndicator {
++  var fraction: Double = 0 { didSet { doubleValue = fraction } }
++
++  init() {
++    super.init(frame: .zero)
++    style = .bar
++    isIndeterminate = false
++    minValue = 0
++    maxValue = 1
++    translatesAutoresizingMaskIntoConstraints = false
++  }
++
++  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
++}
++#else
+ /// Clean linear progress bar matching Stage 1's InstallPanel track.
+ final class RecoveryProgressBar: AuroraLayerView {
+   var fraction: Double = 0 {
+@@ -376,6 +393,8 @@ final class RecoveryProgressBar: AuroraLayerView {
+   }
+ }
+ 
++#endif
++
+ /// Elevated rounded card container matching Stage 1's `InstallerCard`.
+ final class RecoveryCardBox: AuroraLayerView {
+   override init(frame frameRect: NSRect) {
+@@ -573,6 +592,30 @@ final class RecoveryChecklistCard: NSView {
+   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+ }
+ 
++#if INQUILINE
++/// The system's own text field, at the width the page gives it.
++final class RecoveryFieldBox: NSView {
++  init(_ field: NSTextField, width: Double = AuroraDesign.Size.fieldWidth) {
++    super.init(frame: .zero)
++    translatesAutoresizingMaskIntoConstraints = false
++    field.bezelStyle = .roundedBezel
++    field.isBezeled = true
++    field.usesSingleLineMode = true
++    field.cell?.isScrollable = true
++    field.translatesAutoresizingMaskIntoConstraints = false
++    addSubview(field)
++    NSLayoutConstraint.activate([
++      widthAnchor.constraint(equalToConstant: CGFloat(width)),
++      heightAnchor.constraint(equalToConstant: 24),
++      field.leadingAnchor.constraint(equalTo: leadingAnchor),
++      field.trailingAnchor.constraint(equalTo: trailingAnchor),
++      field.centerYAnchor.constraint(equalTo: centerYAnchor),
++    ])
++  }
++
++  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
++}
++#else
+ /// A text field in the mockups' style: a rounded box whose border takes the
+ /// accent while the field is being edited. The field itself stays an
+ /// ordinary (or secure) `NSTextField`.
+@@ -645,3 +688,4 @@ final class RecoveryFieldBox: AuroraLayerView {
+     layer.borderColor = editing ? cg(\.accent) : cg(\.fieldBorder)
+   }
+ }
++#endif
+diff --git a/macOS/Recovery/Sources/RecoverySheet.swift b/macOS/Recovery/Sources/RecoverySheet.swift
+index 399e4d1..4ef2d75 100644
+--- a/macOS/Recovery/Sources/RecoverySheet.swift
++++ b/macOS/Recovery/Sources/RecoverySheet.swift
+@@ -15,11 +15,15 @@ final class RecoverySheet: NSPanel {
+     super.init(
+       contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+       styleMask: [.titled], backing: .buffered, defer: false)
++    #if INQUILINE
++      titleVisibility = .hidden
++    #else
+     titleVisibility = .hidden
+     titlebarAppearsTransparent = true
+     titlebarSeparatorStyle = .none
+-    isReleasedWhenClosed = false
+     backgroundColor = AuroraTheme.card
++    #endif
++    isReleasedWhenClosed = false
+     for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+       standardWindowButton(kind)?.isHidden = true
+     }
+@@ -99,9 +103,11 @@ final class RecoverySheet: NSPanel {
+ 
+     required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+ 
++    #if !INQUILINE
+     override func paint(_ layer: CALayer) {
+       layer.backgroundColor = cg(\.surface)
+       layer.cornerRadius = AuroraTheme.cardRadius
+     }
++    #endif
+   }
+ }
+diff --git a/macOS/Recovery/Sources/RecoveryTheme.swift b/macOS/Recovery/Sources/RecoveryTheme.swift
+index 493e0f1..70c497b 100644
+--- a/macOS/Recovery/Sources/RecoveryTheme.swift
++++ b/macOS/Recovery/Sources/RecoveryTheme.swift
+@@ -1,5 +1,27 @@
+ import AppKit
+ 
++#if INQUILINE
++/// The system's own push button.
++class RecoveryStyledButton: NSButton {
++  enum Role { case primary, secondary, link }
++  let role: Role
++
++  init(role: Role, title: String, target: AnyObject?, action: Selector?) {
++    self.role = role
++    super.init(frame: .zero)
++    self.title = title
++    self.target = target
++    self.action = action
++    bezelStyle = .rounded
++    setButtonType(.momentaryPushIn)
++    if role == .primary { keyEquivalent = "\r" }
++    translatesAutoresizingMaskIntoConstraints = false
++    widthAnchor.constraint(greaterThanOrEqualToConstant: 84).isActive = true
++  }
++
++  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
++}
++#else
+ /// The installer's buttons, drawn from the flavour palette as in the mockups:
+ /// a filled accent primary with a soft glow, an outlined secondary, and a
+ /// link. They stay `NSButton`s, so titles, key equivalents, enabling, focus
+@@ -178,6 +200,8 @@ class RecoveryStyledButton: NSButton {
+   }
+ }
+ 
++#endif
++
+ /// A step's primary action: accent-filled, the window's default button.
+ final class RecoveryPrimaryButton: RecoveryStyledButton {
+   init(title: String, target: AnyObject?, action: Selector?) {
+diff --git a/macOS/Recovery/Sources/main.swift b/macOS/Recovery/Sources/main.swift
+index 615b91d..cc13245 100644
+--- a/macOS/Recovery/Sources/main.swift
++++ b/macOS/Recovery/Sources/main.swift
+@@ -452,6 +452,9 @@ final class InstallerModel {
+               self.operations.append(operation)
+             }
+           }
++          #if INQUILINE
++            RecoveryActions.keepMacOS(owner: owner, password: credential)
++          #endif
+           let account = try RecoveryActions.recoveryAccount()
+           RecoveryTiming.shared.begin("wait_for_restart")
+           RecoveryActions.saveTiming()
+@@ -522,6 +525,9 @@ final class InstallerModel {
+             self.operations.append(operation)
+           }
+         }
++        #if INQUILINE
++          RecoveryActions.keepMacOS(owner: owner, password: credential)
++        #endif
+         DispatchQueue.main.async {
+           self.accountOptional = false
+           self.accountNeedsAuthorization = false
+@@ -561,7 +567,7 @@ final class InstallerModel {
+         do {
+           // Another default volume is not an error: let the person choose
+           // this installation in Startup Disk, which restarts from there.
+-          guard try RecoveryActions.targetIsDefaultBoot() else {
++          guard try RecoveryActions.startsHere() else {
+             InstallerLog.shared.append(
+               "This installation is not the startup disk. Opening Startup Disk.")
+             DispatchQueue.main.async {
+@@ -627,9 +633,16 @@ final class InstallerModel {
+ 
+ enum RecoveryBrand {
+   static let logo: NSImage = {
+-    guard let url = Bundle.main.url(forResource: "AuroraLogo", withExtension: "png"),
++    guard let url = Bundle.main.url(
++      forResource: "AuroraLogo", withExtension: "png"),
+       let image = NSImage(contentsOf: url)
+-    else { preconditionFailure("The Aurora branding asset is missing.") }
++    else {
++      #if INQUILINE && AURORA_STEP2_PREVIEW
++        return NSImage(size: NSSize(width: 64, height: 64))  // tests run without the app's files
++      #else
++        preconditionFailure("The Aurora branding asset is missing.")
++      #endif
++    }
+     image.isTemplate = false
+     return image
+   }()
+@@ -690,6 +703,12 @@ final class InstallerWindow: NSWindow {
+     super.init(
+       contentRect: InstallerWindow.frame,
+       styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
++    #if INQUILINE
++      styleMask = [.titled]
++      isMovableByWindowBackground = false
++      setContentSize(Self.frame.size)
++      return
++    #endif
+     titleVisibility = .hidden
+     titlebarAppearsTransparent = true
+     titlebarSeparatorStyle = .none
+@@ -705,8 +724,12 @@ final class InstallerWindow: NSWindow {
+   }
+ 
+   /// Stage 1's window size, so both stages look the same.
++  #if INQUILINE
++    static let frame = NSRect(x: 0, y: 0, width: 540, height: 240)
++  #else
+   static let frame = NSRect(
+     x: 0, y: 0, width: AuroraDesign.Size.windowWidth, height: AuroraDesign.Size.windowHeight)
++  #endif
+ }
+ 
+ final class AppDelegate: NSObject, NSApplicationDelegate {
+@@ -748,19 +771,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     window.isOpaque = true
+     window.backgroundColor = AuroraTheme.window
+     window.hasShadow = true
+-    window.isMovableByWindowBackground = true
++    #if !INQUILINE
++      window.isMovableByWindowBackground = true
++    #endif
+     NSApp.applicationIconImage = RecoveryBrand.logo
+     LaunchTrace.mark("window.creatingContent")
+     let controller = InstallerView(model: model)
+     window.contentViewController = controller
+     self.controller = controller
+-    window.setFrame(InstallerWindow.frame, display: false)
++    #if INQUILINE
++      window.setContentSize(InstallerWindow.frame.size)
++    #else
++      window.setFrame(InstallerWindow.frame, display: false)
++    #endif
+     LaunchTrace.mark("window.contentCreated")
+     window.center()
+-    window.makeKeyAndOrderFront(nil)
++    #if INQUILINE && AURORA_STEP2_PREVIEW
++      // Pictures are drawn without opening a window.
++      let quiet = InstallerView.quiet
++    #else
++      let quiet = false
++    #endif
++    if !quiet { window.makeKeyAndOrderFront(nil) }
+     LaunchTrace.mark("window.orderedFront")
+     self.window = window
+-    NSApp.activate(ignoringOtherApps: true)
++    if !quiet { NSApp.activate(ignoringOtherApps: true) }
+     installMenus()
+     LaunchTrace.mark("menus.installed")
+     RecoveryTiming.shared.sink = { InstallerLog.shared.append($0, level: .debug, source: "timing") }
+@@ -788,13 +823,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+       menu.addItem(item)
+       return result
+     }
+-    let application = submenu("Aurora Installer")
++    let application = submenu(AuroraStyle.words("Aurora Installer"))
+     application.addItem(
+-      withTitle: "About Aurora Installer",
++      withTitle: AuroraStyle.words("About Aurora Installer"),
+       action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+     application.addItem(.separator())
+     application.addItem(
+-      withTitle: "Hide Aurora Installer", action: #selector(NSApplication.hide(_:)),
++      withTitle: AuroraStyle.words("Hide Aurora Installer"), action: #selector(NSApplication.hide(_:)),
+       keyEquivalent: "h")
+     let hideOthers = application.addItem(
+       withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)),
+@@ -805,7 +840,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+       keyEquivalent: "")
+     application.addItem(.separator())
+     application.addItem(
+-      withTitle: "Quit Aurora Installer", action: #selector(NSApplication.terminate(_:)),
++      withTitle: AuroraStyle.words("Quit Aurora Installer"), action: #selector(NSApplication.terminate(_:)),
+       keyEquivalent: "q")
+ 
+     let edit = submenu("Edit")
+@@ -824,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+       withTitle: "Terminal", action: #selector(openTerminal(_:)), keyEquivalent: "t")
+     terminal.keyEquivalentModifierMask = [.command, .option]
+     terminal.target = self
++    #if !INQUILINE
+     let account = utilities.addItem(
+       withTitle: "Create Recovery Account…", action: #selector(createRecoveryAccount(_:)),
+       keyEquivalent: "")
+@@ -835,6 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+         withTitle: "Remove macOS…", action: #selector(removeMacOS(_:)), keyEquivalent: "")
+       removal.target = self
+     }
++    #endif
+ 
+     let windows = submenu("Window")
+     windows.addItem(
+@@ -847,10 +884,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     }
+     NSApp.windowsMenu = windows
+     let help = submenu("Help")
++    #if !INQUILINE
+     let previewHelp = help.addItem(
+       withTitle: "About Aurora Recovery", action: #selector(showPreviewHelp(_:)), keyEquivalent: ""
+     )
+     previewHelp.target = self
++    #endif
+     NSApp.helpMenu = help
+     NSApp.mainMenu = menu
+   }
+@@ -862,7 +901,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     else { return false }
+     // Shots follow the requested appearance (dark unless asked for light).
+     let wantsDark = RecoveryBranding.appearance != .light
++    #if !INQUILINE
+     precondition(AuroraStyle.isDark(NSApp.effectiveAppearance) == wantsDark)
++    #endif
+     let screen =
+       CommandLine.arguments.first(where: { $0.hasPrefix("--preview-stage=") })
+       .map { String($0.dropFirst("--preview-stage=".count)) } ?? "welcome"
+@@ -875,6 +916,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     case "account": model.stage = .account
+     case "complete": model.stage = .complete
+     case "error": model.stage = .welcome
++    #if INQUILINE && AURORA_STEP2_PREVIEW
++      case "password": controller?.showAuthorization(repair: false)
++      case "ready":
++        RecoveryActions.nextStart = .android
++        model.stage = .complete
++    #endif
+     default: model.stage = .welcome
+     }
+     let output = URL(fileURLWithPath: String(argument.dropFirst("--snapshot=".count)))
+@@ -882,11 +929,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     // also observes the native alert surface without interacting with it.
+     let capture = Timer(timeInterval: 1, repeats: false) { _ in
+       let surface =
+-        screen == "error" ? (window.attachedSheet ?? NSApp.modalWindow ?? window) : window
++        screen == "error" || screen == "password"
++        ? (window.attachedSheet ?? NSApp.modalWindow ?? InstallerView.captured ?? window) : window
+       surface.contentView?.layoutSubtreeIfNeeded()
+       if let view = surface.contentView,
+         let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+       {
++        #if INQUILINE
++          // The window's own background isn't part of its view.
++          NSGraphicsContext.saveGraphicsState()
++          NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
++          surface.effectiveAppearance.performAsCurrentDrawingAppearance {
++            NSColor.windowBackgroundColor.setFill()
++            view.bounds.fill()
++          }
++          NSGraphicsContext.restoreGraphicsState()
++        #endif
+         view.cacheDisplay(in: view.bounds, to: bitmap)
+         do {
+           guard let bytes = bitmap.representation(using: .png, properties: [:]) else {
+@@ -993,7 +1051,11 @@ let delegate = AppDelegate()
+ LaunchTrace.mark("entry.delegateCreated")
+ app.delegate = delegate
+ LaunchTrace.mark("entry.beforeActivationPolicy")
+-app.setActivationPolicy(.regular)
++#if INQUILINE && AURORA_STEP2_PREVIEW
++  app.setActivationPolicy(InstallerView.quiet ? .prohibited : .regular)
++#else
++  app.setActivationPolicy(.regular)
++#endif
+ LaunchTrace.mark("entry.activationPolicySet")
+ LaunchTrace.mark("entry.beforeRun")
+ app.run()
+diff --git a/macOS/Recovery/Tests/UI/InstallerViewStateTests.swift b/macOS/Recovery/Tests/UI/InstallerViewStateTests.swift
+index 549adc5..be24bc8 100644
+--- a/macOS/Recovery/Tests/UI/InstallerViewStateTests.swift
++++ b/macOS/Recovery/Tests/UI/InstallerViewStateTests.swift
+@@ -321,6 +321,7 @@ final class InstallerViewStateTests: XCTestCase {
+     XCTAssertFalse(labels(in: controller.view).contains { $0.hasSuffix(" up to start") })
+   }
+ 
++  #if !INQUILINE
+   func testLinkFocusRingHugsItsWordsAndPillsKeepTheirShape() {
+     let bounds = NSRect(x: 0, y: 0, width: 160, height: 32)
+     XCTAssertEqual(RecoveryStyledButton.focusRingRadius(role: .primary, bounds: bounds), 16)
+@@ -329,6 +330,7 @@ final class InstallerViewStateTests: XCTestCase {
+       RecoveryStyledButton.focusRingRadius(role: .link, bounds: bounds),
+       CGFloat(AuroraDesign.Space.s))
+   }
++  #endif
+ 
+   func testUpdatesAndRestoresLeaveTheKeyChoiceOut() throws {
+     let model = InstallerModel()
+diff --git a/macOS/Sources/AuroraAppleInstaller/AndroidSystemInstallation.swift b/macOS/Sources/AuroraAppleInstaller/AndroidSystemInstallation.swift
+new file mode 100644
+index 0000000..e0e5a14
+--- /dev/null
++++ b/macOS/Sources/AuroraAppleInstaller/AndroidSystemInstallation.swift
+@@ -0,0 +1,164 @@
++#if os(macOS)
++  import Darwin
++  import Foundation
++
++  /// Android's own part of an installation, after Aurora has divided the
++  /// disk, prepared the startup volume and published this Mac's firmware.
++  ///
++  /// The signed payload carries only our own files: Google's system may not
++  /// be redistributed, so it can't be the payload's root image. The payload's
++  /// `engineMember` (`inqnative system`) streams it from Google onto the Root
++  /// partition and rebuilds the vendor partition with the firmware this
++  /// installer gathered. It runs from a root-only copy taken out of the
++  /// payload, which the signed catalog has authenticated.
++  struct AndroidSystemInstallation: Sendable {
++    static let evidence = "inquiline-android-system"
++    static let engineMember = "android/engine.tar.xz"
++
++    enum Failure: Error, Equatable { case engineUnavailable }
++
++    /// The Android step of a package whose system isn't in its payload, or nil
++    /// for every other system.
++    static func required(
++      by package: ImportedEngineHandoffPackage, owner: uid_t
++    ) throws -> AndroidSystemInstallation? {
++      let metadata = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
++        .read(package.metadataURL.lastPathComponent, maximum: 65_536)
++      let profile = try NativePayloadPreflight.target(metadata)["installation_profile"] as? String
++      guard let profile, DistributionRegistry.fetchesSystem(profile) else { return nil }
++      return AndroidSystemInstallation(payload: package.payloadURL)
++    }
++
++    let payload: URL
++    var run:
++      @Sendable (_ executable: String, _ arguments: [String], _ action: String) throws ->
++        Void = { try Self.tool($0, $1, action: $2) }
++
++    /// What the engine's event line says on the Install screen: the step, and
++    /// the download's percentage. Nil for a line that changes nothing there.
++    static func status(_ line: String) -> String? {
++      guard let event = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
++      else { return nil }
++      switch event["event"] as? String {
++      case "progress":
++        guard event["step"] as? String == "download",
++          let done = (event["done"] as? NSNumber)?.doubleValue,
++          let total = (event["total"] as? NSNumber)?.doubleValue, total > 0
++        else { return nil }
++        let percent = min(max(Int(done * 100 / total), 0), 100)
++        return "Downloading Android from Google (\(percent)%)…"
++      case "step":
++        switch event["name"] as? String {
++        case "download": return "Downloading Android from Google…"
++        case "policy", "speakers", "vendor", "firmware", "write-vendor":
++          return "Adding this Mac’s drivers…"
++        case "initrd": return "Preparing startup…"
++        default: return nil
++        }
++      default: return nil
++      }
++    }
++
++    func prepare(target: NativeInstallationTarget, journal: NativeInstallJournalFile, plan: String)
++      throws
++    {
++      let receipt = try JSONSerialization.data(
++        withJSONObject: [
++          "plan_digest": plan, "root_partition": target.partitions.partitions[2].uuid.lowercased(),
++        ], options: [.sortedKeys, .withoutEscapingSlashes])
++      if try journal.containsEvidence(Self.evidence) {
++        guard try journal.readEvidence(Self.evidence) == receipt else {
++          throw NativeHandoffValidationError.invalidEvidence
++        }
++        return
++      }
++      let root = target.partitions.partitions[2]
++      guard
++        let current = target.snapshot.partitions.first(where: { $0.uuid == root.uuid }),
++        current.offset == root.offset, current.size == root.size
++      else { throw NativeHandoffValidationError.changedLayout }
++
++      var template = Array(
++        (InstallerProductIdentity.helperWorkingDirectory + "/android-engine.XXXXXX").utf8CString)
++      guard mkdtemp(&template) != nil else { throw Failure.engineUnavailable }
++      let directory = URL(
++        fileURLWithPath: template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) },
++        isDirectory: true)
++      defer { try? FileManager.default.removeItem(at: directory) }
++      let resources = try unpack(into: directory)
++      try target.verifyUnchanged()
++      try run(
++        resources.appendingPathComponent("python/bin/python3").path,
++        [
++          "-I", "-B", resources.appendingPathComponent("core/run.py").path, "--json", "system",
++          "--root", current.identifier, "--esp", target.espRoot().path, "--record",
++        ], "Android couldn't be installed")
++      try target.verifyUnchanged()
++      try journal.publishEvidence(receipt, identifier: Self.evidence)
++    }
++
++    /// Takes the engine out of the payload; without it nothing is written.
++    func unpack(into directory: URL) throws -> URL {
++      let action = "The Android installer couldn't be read"
++      let engine = directory.appendingPathComponent("engine", isDirectory: true)
++      try FileManager.default.createDirectory(
++        at: engine, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
++      try run(
++        "/usr/bin/unzip", ["-q", payload.path, Self.engineMember, "-d", directory.path], action)
++      let archive = directory.appendingPathComponent(Self.engineMember)
++      try run("/usr/bin/tar", ["-xJof", archive.path, "-C", engine.path], action)
++      try FileManager.default.removeItem(at: archive)
++      return engine
++    }
++
++    /// Runs until the tool ends; cancelling the installation stops it.
++    static func tool(_ executable: String, _ arguments: [String], action: String) throws {
++      try Task.checkCancellation()
++      let process = Process()
++      process.executableURL = URL(fileURLWithPath: executable)
++      process.arguments = arguments
++      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
++      process.standardInput = FileHandle.nullDevice
++      let output = Pipe()
++      let errors = Pipe()
++      process.standardOutput = output
++      process.standardError = errors
++      // Read here: the pipe's own queue doesn't have this task's recorder.
++      let recorder = InstallerTimingRecorder.current
++      defer { recorder?.detail(nil) }
++      let lines = BoundedStandardErrorCollector { line in
++        if let status = status(line) { recorder?.detail(status) }
++        if line.contains("\"event\": \"step\"") { InstallerLog.record(.progress, line) }
++      }
++      let collected = BoundedStandardErrorCollector(limit: 16_384)
++      try lines.start(reading: output.fileHandleForReading)
++      try collected.start(reading: errors.fileHandleForReading)
++      defer {
++        lines.cancel()
++        collected.cancel()
++      }
++      let exited = DispatchSemaphore(value: 0)
++      process.terminationHandler = { _ in exited.signal() }
++      let log = InstallerProcessLog.begin(executable, arguments)
++      do { try process.run() } catch {
++        log?.failed("Couldn't start")
++        throw error
++      }
++      while exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
++        guard Task.isCancelled else { continue }
++        process.terminate()
++        exited.wait()
++        log?.failed("Stopped when the task was cancelled")
++        throw CancellationError()
++      }
++      let captured = collected.finish()
++      _ = lines.finish()
++      log?.end(process, standardError: captured.data, truncated: captured.truncated)
++      guard process.terminationReason == .exit, process.terminationStatus == 0 else {
++        throw NativeToolFailure(
++          action: action, executable: executable, process: process,
++          standardError: captured.data, truncated: captured.truncated)
++      }
++    }
++  }
++#endif
+diff --git a/macOS/Sources/AuroraAppleInstaller/AuroraRemoval.swift b/macOS/Sources/AuroraAppleInstaller/AuroraRemoval.swift
+index 6f03e68..5b4d7df 100644
+--- a/macOS/Sources/AuroraAppleInstaller/AuroraRemoval.swift
++++ b/macOS/Sources/AuroraAppleInstaller/AuroraRemoval.swift
+@@ -457,11 +457,11 @@
+             bytes: installation.esp.size))
+         for part in installation.linux {
+           deletions.append(
+-            AuroraRemovalItem(title: "Linux partition", detail: part.identifier, bytes: part.size))
++            AuroraRemovalItem(title: "\(InstalledSystem.word) partition", detail: part.identifier, bytes: part.size))
+         }
+         if installation.linux.isEmpty {
+           notes.append(
+-            "This installation has no Linux partitions of its own. A Linux system that starts through it (for example from an external disk) won’t start after removal. Its data isn’t touched."
++            "This installation has no \(InstalledSystem.word) partitions of its own. \(InstalledSystem.withArticle.prefix(1).uppercased() + InstalledSystem.withArticle.dropFirst()) system that starts through it (for example from an external disk) won’t start after removal. Its data isn’t touched."
+           )
+         }
+       } else if let partial {
+@@ -558,6 +558,11 @@
+       }
+     }
+ 
++    /// The members that are no longer on the disk.
++    func gone(from current: RemovalSnapshot) -> Set<String> {
++      Set(members.map(\.uuid)).subtracting(current.partitions.map(\.uuid))
++    }
++
+     func live(_ part: RemovalPartition, in current: RemovalSnapshot) throws -> RemovalPartition {
+       guard let found = current.partitions.first(where: { $0 == part }) else {
+         throw RemovalFailure(message: "The disk changed. Removal stopped.")
+@@ -743,7 +748,7 @@
+       var removed = Set<String>()
+       // Delete the startup container first: if a volume is busy, diskutil refuses
+       // before the Linux partitions are touched. No force-unmount or -force fallback.
+-      for (index, member) in plan.members.enumerated() {
++      for (index, member) in plan.members.enumerated() where !removed.contains(member.uuid) {
+         let current = try disks.snapshot()
+         try plan.validate(current, removed: removed)
+         let target = try plan.live(member, in: current)
+@@ -767,7 +772,11 @@
+             detail: (error as? RemovalFailure)?.message ?? error.localizedDescription)
+         }
+         removed.insert(member.uuid)
+-        try plan.validate(disks.snapshot(), removed: removed)
++        let after = try disks.snapshot()
++        // macOS deletes the Apple_Boot it keeps behind a partition together
++        // with that partition. All members were approved for erasing.
++        if plan.kind == .eraseToFreeSpace { removed.formUnion(plan.gone(from: after)) }
++        try plan.validate(after, removed: removed)
+       }
+       // Erase leaves the extent unallocated: nothing grows into it.
+       if plan.kind == .eraseToFreeSpace {
+diff --git a/macOS/Sources/AuroraAppleInstaller/AuroraRemovalDiskOperator.swift b/macOS/Sources/AuroraAppleInstaller/AuroraRemovalDiskOperator.swift
+index 076af49..9f685ac 100644
+--- a/macOS/Sources/AuroraAppleInstaller/AuroraRemovalDiskOperator.swift
++++ b/macOS/Sources/AuroraAppleInstaller/AuroraRemovalDiskOperator.swift
+@@ -174,7 +174,7 @@
+         guard size > 0, !offset.addingReportingOverflow(size).overflow else { throw invalid() }
+         return RemovalPartition(
+           identifier: try string(info, "DeviceIdentifier"), uuid: try uuid(info, "DiskUUID"),
+-          type: try string(info, "Content"), offset: offset, size: size,
++          type: InstalledSystem.partitionType(try string(info, "Content")), offset: offset, size: size,
+           name: info["VolumeName"] as? String ?? "")
+       }.sorted { $0.offset < $1.offset }
+       guard Set(parts.map(\.uuid)).count == parts.count,
+@@ -544,7 +544,7 @@
+       let info = try plist(["info", "-plist", part.identifier])
+       guard try string(info, "DeviceIdentifier") == part.identifier,
+         try uuid(info, "DiskUUID") == part.uuid, try string(info, "ParentWholeDisk") == disk,
+-        try string(info, "Content") == part.type,
++        InstalledSystem.partitionType(try string(info, "Content")) == part.type,
+         try number(info, "PartitionMapPartitionOffset") == part.offset,
+         try number(info, "Size") == part.size
+       else { throw RemovalFailure(message: "The disk identity changed. Removal stopped.") }
+diff --git a/macOS/Sources/AuroraAppleInstaller/AuroraRemovalRecognition.swift b/macOS/Sources/AuroraAppleInstaller/AuroraRemovalRecognition.swift
+index ffda1a3..4c2bf32 100644
+--- a/macOS/Sources/AuroraAppleInstaller/AuroraRemovalRecognition.swift
++++ b/macOS/Sources/AuroraAppleInstaller/AuroraRemovalRecognition.swift
+@@ -530,7 +530,7 @@
+           title: "EFI partition\(named)", detail: part.identifier, bytes: part.size)
+       case "Linux Filesystem":
+         return AuroraRemovalItem(
+-          title: "Linux partition\(named)", detail: part.identifier, bytes: part.size)
++          title: "\(InstalledSystem.word) partition\(named)", detail: part.identifier, bytes: part.size)
+       default:
+         return AuroraRemovalItem(
+           title: "Partition\(named)", detail: "\(part.identifier) · \(part.type)", bytes: part.size)
+diff --git a/macOS/Sources/AuroraAppleInstaller/ClosedEngineHelperServer.swift b/macOS/Sources/AuroraAppleInstaller/ClosedEngineHelperServer.swift
+index 15462d1..3aad584 100644
+--- a/macOS/Sources/AuroraAppleInstaller/ClosedEngineHelperServer.swift
++++ b/macOS/Sources/AuroraAppleInstaller/ClosedEngineHelperServer.swift
+@@ -421,6 +421,7 @@
+             }
+             phase = next
+           }
++          if approved.plan.kind != .freeSpace { InstalledSystem.forgetRecords() }
+           let name = approved.plan.installation?.name ?? approved.plan.partial?.name
+           var message: String
+           if let erased = approved.plan.erased {
+@@ -489,6 +490,20 @@
+       return reply
+     }
+ 
++    /// After an erase: gives the free space directly after macOS back to it.
++    /// The reply names what went back. Nil when there is none or macOS did not
++    /// take it; the space then stays free and the app offers to return it.
++    func returnErasedSpace(_ authorization: MachineOwnerAuthorization) async -> AuroraRemovalReply? {
++      guard
++        let space = try? await removal(ticketID: nil, confirmation: "", authorization: nil).ticket,
++        space.kind == .freeSpace,
++        let reply = try? await removal(
++          ticketID: space.id, confirmation: space.confirmation, authorization: authorization),
++        reply.completed
++      else { return nil }
++      return AuroraRemovalReply(ticket: space, completed: true, message: reply.message)
++    }
++
+     private func requireNoInterruptedRemoval() throws {
+       let entries = try FileManager.default.contentsOfDirectory(
+         at: workingDirectory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+@@ -498,7 +513,7 @@
+         guard properties.isRegularFile == true, properties.isSymbolicLink != true,
+           let journal = try? JSONDecoder().decode(
+             RemovalJournalPhase.self, from: Data(contentsOf: entry)),
+-          ["complete", "stopped"].contains(journal.phase)
++          try ["complete", "stopped"].contains(journal.phase) || settleErase(entry)
+         else {
+           throw RemovalFailure(
+             message:
+@@ -508,6 +523,26 @@
+       }
+     }
+ 
++    /// An erase that was cut off (the Mac was switched off, or the check after a
++    /// step failed) deleted some of the reviewed partitions and moved nothing.
++    /// If the disk is still the reviewed layout minus those, a fresh scan can
++    /// plan the rest, exactly as after a stopped one, so its record is closed.
++    private func settleErase(_ entry: URL) throws -> Bool {
++      guard InstalledSystem.word == "Android",
++        let journal = try? JSONDecoder().decode(
++          RemovalJournal.self, from: Data(contentsOf: entry)),
++        journal.plan.kind == .eraseToFreeSpace, journal.phase.hasPrefix("removing-"),
++        let current = try? removalDisks.snapshot()
++      else { return false }
++      let gone = journal.plan.gone(from: current)
++      guard (try? journal.plan.validate(current, removed: gone)) != nil else { return false }
++      let phase = gone.count == journal.plan.members.count ? "complete" : "stopped"
++      try JSONEncoder().encode(RemovalJournal(plan: journal.plan, phase: phase))
++        .write(to: entry, options: .atomic)
++      if phase == "complete" { InstalledSystem.forgetRecords() }
++      return true
++    }
++
+     /// `progress` is optional and advisory: when a connected app exports the
+     /// journal callback, the helper tails the run's journal and forwards whole
+     /// lines. Passing nil reproduces the previous behavior exactly.
+@@ -988,9 +1023,16 @@
+           let authorization =
+             ticket.isEmpty
+             ? nil : try MachineOwnerAuthorization(username: machineOwner, password: password)
+-          let result = try await server.removal(
++          var result = try await server.removal(
+             ticketID: UUID(uuidString: ticket), confirmation: confirmation,
+             authorization: authorization, erasing: erasing)
++          // The helper retires after a completed operation, so what belongs
++          // to this one is done before the reply, not asked for after it.
++          if result.completed, erasing != nil, InstalledSystem.word == "Android", let authorization,
++            let returned = await server.returnErasedSpace(authorization)
++          {
++            result = returned
++          }
+           reply(try JSONEncoder().encode(result), nil)
+           if result.completed { await server.retireAfterCompletion() }
+         } catch {
+diff --git a/macOS/Sources/AuroraAppleInstaller/Distributions/Android.swift b/macOS/Sources/AuroraAppleInstaller/Distributions/Android.swift
+new file mode 100644
+index 0000000..ab00d78
+--- /dev/null
++++ b/macOS/Sources/AuroraAppleInstaller/Distributions/Android.swift
+@@ -0,0 +1,28 @@
++extension DistributionDescriptor {
++  /// Android's desktop, enabled only by `AURORA_FLAVOUR=inquiline`. Its
++  /// payload has the boot files and a marker for the Root partition; the
++  /// system comes from Google during installation.
++  public static let android = DistributionDescriptor(
++    distribution: .android, title: "Inquiline Native", shortTitle: "Android",
++    desktops: [.androidDesktop],
++    noticeMarkdown:
++      "Inquiline Native installs Google's own Android files, downloaded from Google during "
++      + "installation, and is not provided or endorsed by Google or Apple. Android is a "
++      + "trademark of Google LLC.",
++    startupTitle: "Inquiline Native",
++    payloadLayouts: [.init("android-v1", filesystem: "android")],
++    capabilities: [.fetchesSystem], availability: androidAvailability,
++    summary: "Desktop windows and Google Play",
++    pitch: "Android 17 with desktop windows and Google Play, running directly on your Mac.")
++}
++
++#if AURORA_ENABLE_ANDROID
++  private let androidAvailability = DistributionDescriptor.Availability.everyone
++#else
++  private let androidAvailability = DistributionDescriptor.Availability.hidden
++#endif
++
++extension DesktopDescriptor {
++  public static let androidDesktop = DesktopDescriptor(
++    .desktop, title: "Desktop", blurb: "Windows and a taskbar", illustration: .windows)
++}
+diff --git a/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionDescriptor.swift b/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionDescriptor.swift
+index cc557fa..abeb487 100644
+--- a/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionDescriptor.swift
++++ b/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionDescriptor.swift
+@@ -25,6 +25,10 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
+     /// Installation moves Boot to another GPT slot, so payload preflight
+     /// requires a GRUB that finds Boot by filesystem UUID.
+     public static let requiresPortableGRUB = Self(rawValue: 1 << 1)
++    /// The signed payload carries no system: `AndroidSystemInstallation`
++    /// fetches it from its publisher, so a build without that engine refuses
++    /// the installation before it changes the disk.
++    public static let fetchesSystem = Self(rawValue: 1 << 2)
+   }
+ 
+   /// A signed payload layout this distribution's metadata may name, and
+@@ -46,6 +50,9 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
+   public let title: String
+   /// The name on the chooser's tile, which names the base distribution.
+   public let shortTitle: String
++  /// The new startup volume's whole name when it isn't Aurora and
++  /// `shortTitle`.
++  public let startupTitle: String?
+   /// The desktops in the order the chooser shows them.
+   public let desktops: [DesktopDescriptor]
+   /// The desktop preselected for a new installation.
+@@ -81,7 +88,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
+     distribution: AuroraDistribution, title: String, shortTitle: String,
+     desktops: [DesktopDescriptor],
+     defaultDesktop: AuroraDesktop? = nil, noticeMarkdown: String,
+-    legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
++    startupTitle: String? = nil, legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
+     capabilities: Capabilities = [.desktopChoice], availability: Availability,
+     summary: String? = nil, pitch: String? = nil, encryptsByDefault: Bool = false,
+     logo: String? = nil
+@@ -89,6 +96,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
+     self.distribution = distribution
+     self.title = title
+     self.shortTitle = shortTitle
++    self.startupTitle = startupTitle
+     self.desktops = desktops
+     self.defaultDesktop = defaultDesktop ?? desktops[0].desktop
+     self.noticeMarkdown = noticeMarkdown
+@@ -106,7 +114,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
+   /// The new startup volume's name in Startup Options: Aurora, then the
+   /// distribution as the chooser names it ("Aurora Debian Testing"). No
+   /// desktop, so every flavour of one distribution reads the same.
+-  public var startupName: String { "Aurora " + shortTitle }
++  public var startupName: String { startupTitle ?? "Aurora " + shortTitle }
+   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
+   /// The tile's lettermark, drawn when `logo` is nil.
+   public var monogram: String { String(shortTitle.prefix(1)) }
+@@ -154,4 +162,6 @@ public enum DesktopIllustration: Hashable, Sendable {
+   case shell
+   /// Tiled windows under Omarchy's bar.
+   case tiling
++  /// Free windows over a wallpaper, with a taskbar.
++  case windows
+ }
+diff --git a/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionRegistry.swift b/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionRegistry.swift
+index 094cb80..762e003 100644
+--- a/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionRegistry.swift
++++ b/macOS/Sources/AuroraAppleInstaller/Distributions/DistributionRegistry.swift
+@@ -2,7 +2,7 @@
+ /// new distribution is one line here plus its descriptor file.
+ public enum DistributionRegistry {
+   public static let all: [DistributionDescriptor] = [
+-    .fedora, .arch, .nixos, .debian, .ubuntu, .omarchy,
++    .fedora, .arch, .nixos, .debian, .ubuntu, .omarchy, .android,
+   ]
+ 
+   /// What this build can install: every entry that is not hidden.
+@@ -51,6 +51,14 @@ public enum DistributionRegistry {
+     }
+   }
+ 
++  /// Whether a profile's system is fetched during installation instead of
++  /// coming with its payload.
++  public static func fetchesSystem(_ profileID: String) -> Bool {
++    all.contains {
++      $0.capabilities.contains(.fetchesSystem) && $0.profileIDs.contains(profileID)
++    }
++  }
++
+   /// Every desktop any entry offers, first appearance first.
+   static var desktops: [DesktopDescriptor] {
+     var seen = Set<AuroraDesktop>()
+diff --git a/macOS/Sources/AuroraAppleInstaller/InstallationSelection.swift b/macOS/Sources/AuroraAppleInstaller/InstallationSelection.swift
+index 2a99476..50245ac 100644
+--- a/macOS/Sources/AuroraAppleInstaller/InstallationSelection.swift
++++ b/macOS/Sources/AuroraAppleInstaller/InstallationSelection.swift
+@@ -39,6 +39,7 @@ public struct AuroraDistribution: RawRepresentable, Hashable, Codable, Identifia
+   public static let omarchy = Self(id: "omarchy")
+   public static let debian = Self(id: "debian")
+   public static let ubuntu = Self(id: "ubuntu")
++  public static let android = Self(id: "android")
+ 
+   /// Every registered distribution, hidden ones included, in chooser order.
+   public static var allCases: [Self] { DistributionRegistry.all.map(\.distribution) }
+@@ -96,6 +97,7 @@ public struct AuroraDesktop: RawRepresentable, Hashable, Codable, Identifiable,
+   public static let gnome = Self(id: "gnome")
+   public static let minimal = Self(id: "minimal")
+   public static let hyprland = Self(id: "hyprland")
++  public static let desktop = Self(id: "desktop")
+ 
+   public static var allCases: [Self] { DistributionRegistry.desktops.map(\.desktop) }
+ 
+diff --git a/macOS/Sources/AuroraAppleInstaller/InstalledSystem.swift b/macOS/Sources/AuroraAppleInstaller/InstalledSystem.swift
+new file mode 100644
+index 0000000..cfa72e3
+--- /dev/null
++++ b/macOS/Sources/AuroraAppleInstaller/InstalledSystem.swift
+@@ -0,0 +1,50 @@
++import Foundation
++
++/// What this build's screens call the system it installs.
++public enum InstalledSystem {
++  #if AURORA_ENABLE_ANDROID
++    public static let word = "Android"
++    public static let withArticle = "an Android"
++  #else
++    public static let word = "Linux"
++    public static let withArticle = "a Linux"
++  #endif
++
++  /// The type a partition counts as. Inquiline Native 0.1 and 0.2 gave Android
++  /// one partition with a type of its own, which became Android's own
++  /// partitions on the first start; two of those have Google's types. macOS
++  /// added a small Apple_Boot of its own behind it. They are the system's
++  /// partitions like the Linux ones Aurora makes, and are erased with their
++  /// startup volume.
++  static func partitionType(_ content: String) -> String {
++    #if AURORA_ENABLE_ANDROID
++      if [
++        "B6FA30DA-92D2-4A9A-96F1-871EC6486200", "88434509-D9D1-487D-B82C-15EF964CBD4B",
++        "FE3A2A5D-4F32-41A7-B725-ACCC3285A309", "APPLE_BOOT",
++      ].contains(content.uppercased()) {
++        return "Linux Filesystem"
++      }
++    #endif
++    return content
++  }
++
++  /// What the installers keep on the Mac about an installed Android, outside
++  /// its partitions. It goes with Android: 0.1 and 0.2 continue from their
++  /// record, so with an old one a new installation ends before it starts, and
++  /// the app compares its drivers with the installed ones by theirs.
++  static func forgetRecords(root: URL = URL(fileURLWithPath: "/", isDirectory: true)) {
++    #if AURORA_ENABLE_ANDROID
++      let files = FileManager.default
++      for path in [
++        "private/var/db/inqnative.state.json", "private/var/db/inqnative.state.vendorfw",
++        "private/var/tmp/inquiline-install.jsonl", "private/var/tmp/inquiline-install.log",
++        "private/var/tmp/inquiline-update.jsonl", "private/var/tmp/inquiline-update.log",
++        "Library/Application Support/Inquiline Native/installed.json",
++      ] {
++        try? files.removeItem(at: root.appendingPathComponent(path))
++      }
++      // Only when nothing else is in it.
++      rmdir(root.appendingPathComponent("Library/Application Support/Inquiline Native").path)
++    #endif
++  }
++}
+diff --git a/macOS/Sources/AuroraAppleInstaller/InstallerProductIdentity.swift b/macOS/Sources/AuroraAppleInstaller/InstallerProductIdentity.swift
+index e951f6d..5642c50 100644
+--- a/macOS/Sources/AuroraAppleInstaller/InstallerProductIdentity.swift
++++ b/macOS/Sources/AuroraAppleInstaller/InstallerProductIdentity.swift
+@@ -4,7 +4,9 @@ import Foundation
+ /// AuroraInstallerIdentityPlugin.
+ public enum InstallerProductIdentity {
+   public static let appName = InstallerBuildConfiguration.appName
+-  public static let recoveryAppBundleName = appName + ".app"
++  /// The name of its folder on the startup volume, which Recovery also looks
++  /// for; the same for every flavour.
++  public static let recoveryAppBundleName = "Aurora Installer.app"
+   public static let installedRecoveryTemplateDirectory =
+     "/Library/PrivilegedHelperTools/" + helperIdentifier + ".RecoveryTemplate"
+   /// The name the app had before the rename; package-installed copies may
+diff --git a/macOS/Sources/AuroraAppleInstaller/NativeInstallationFinishing.swift b/macOS/Sources/AuroraAppleInstaller/NativeInstallationFinishing.swift
+index b468362..43e6614 100644
+--- a/macOS/Sources/AuroraAppleInstaller/NativeInstallationFinishing.swift
++++ b/macOS/Sources/AuroraAppleInstaller/NativeInstallationFinishing.swift
+@@ -54,10 +54,12 @@
+       } else if peripherals != nil {
+         throw NativeFirmwareInputFailure.invalidSource
+       }
++      let android = try AndroidSystemInstallation.required(by: package, owner: owner)
+       let ambientLight = try usesPreparedPeripherals ? nil : collectAmbientLight()
+       return NativeInstallationFinishingExecution(
+         package: package, approved: approved, stub: stub, peripherals: peripherals,
+-        owner: owner, environment: environment, disks: disks, ambientLight: ambientLight)
++        owner: owner, environment: environment, disks: disks, ambientLight: ambientLight,
++        android: android)
+     }
+   }
+ 
+@@ -70,6 +72,7 @@
+     let environment: NativeHandoffEnvironment
+     let disks: NativeAPFSPlatform
+     let ambientLight: Data?
++    let android: AndroidSystemInstallation?
+ 
+     private func vendorFirmware() -> NativeVendorFirmware {
+       NativeVendorFirmware(
+@@ -93,6 +96,16 @@
+           journal: journal, authorization: authorization, bootstrap: sourceBootstrap,
+           remotePrefetch: remotePrefetch)
+       }
++      if let android {
++        try InstallerPerformance.measure("android_system") {
++          let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
++          try android.prepare(
++            target: NativeInstallationTarget(
++              package: package, approved: approved, journal: file, authorization: authorization,
++              bootstrap: sourceBootstrap, owner: owner, environment: environment, disks: disks),
++            journal: file, plan: approved.planDigest)
++        }
++      }
+       try await InstallerPerformance.measuring("recovery_installation") {
+         try await NativeRecoveryInstallation(
+           package: package, approved: approved, template: recovery,
+diff --git a/macOS/Sources/AuroraAppleInstaller/NativeInstallerExecutor.swift b/macOS/Sources/AuroraAppleInstaller/NativeInstallerExecutor.swift
+index 08d62fb..80389a5 100644
+--- a/macOS/Sources/AuroraAppleInstaller/NativeInstallerExecutor.swift
++++ b/macOS/Sources/AuroraAppleInstaller/NativeInstallerExecutor.swift
+@@ -774,7 +774,7 @@
+       }
+       let name = errorName(error)
+       switch error {
+-      case is NativeRawImageError: return (.unclassified, "The Linux image could not be written.")
++      case is NativeRawImageError: return (.unclassified, "The \(InstalledSystem.word) image could not be written.")
+       case NativeOSPartitionError.commandFailed:
+         return (
+           .unclassified,
+@@ -964,7 +964,7 @@
+           listed = " (also \(peers.prefix(2).joined(separator: ", ")), ...)"
+         }
+         return "Linux root \(root) spans a \(count)-device Btrfs filesystem\(listed). "
+-          + "Reset can't include the other member; back up, erase each Linux row on Partitions, "
++          + "Reset can't include the other member; back up, erase each \(InstalledSystem.word) row on Partitions, "
+           + "then install fresh."
+       }
+       guard
+@@ -974,7 +974,7 @@
+         String(format: "%.1f MB", Double(bytes) / 1_000_000)
+       }
+       return "The EFI partition has \(megabytes(available)) free, but the new boot files need "
+-        + "\(megabytes(required)). Erase Linux and install it again to recreate the partition."
++        + "\(megabytes(required)). Erase \(InstalledSystem.word) and install it again to recreate the partition."
+     }
+ 
+     static let networkSummary =
+@@ -1448,8 +1448,8 @@
+         switch self {
+         case .apfs: "disk preparation"
+         case .stubFiles: "macOS boot files"
+-        case .osPartitions: "Linux partition"
+-        case .payloadImages: "Linux image"
++        case .osPartitions: "\(InstalledSystem.word) partition"
++        case .payloadImages: "\(InstalledSystem.word) image"
+         case .espFiles: "EFI partition"
+         case .finishing: "firmware and Recovery"
+         }
+diff --git a/macOS/Sources/AuroraAppleInstaller/NativePartitionErase.swift b/macOS/Sources/AuroraAppleInstaller/NativePartitionErase.swift
+index b8a621f..4b580d2 100644
+--- a/macOS/Sources/AuroraAppleInstaller/NativePartitionErase.swift
++++ b/macOS/Sources/AuroraAppleInstaller/NativePartitionErase.swift
+@@ -74,7 +74,7 @@
+           }
+           if let part = members.first(where: { $0.type == "EFI" && boot.contains($0.uuid) }) {
+             return
+-              "“\(system.label)” starts Linux from the EFI partition \(part.identifier). Erase “\(system.label)” together with it."
++              "“\(system.label)” starts \(InstalledSystem.word) from the EFI partition \(part.identifier). Erase “\(system.label)” together with it."
+           }
+         }
+       }
+diff --git a/macOS/Sources/AuroraAppleInstaller/NativePayloadPreflight.swift b/macOS/Sources/AuroraAppleInstaller/NativePayloadPreflight.swift
+index 3e975eb..79f3574 100644
+--- a/macOS/Sources/AuroraAppleInstaller/NativePayloadPreflight.swift
++++ b/macOS/Sources/AuroraAppleInstaller/NativePayloadPreflight.swift
+@@ -96,6 +96,10 @@
+           throw NativePayloadPreflightError.invalidPayload
+         }
+       }
++      if filesystem == "android" {
++        guard let engine = members[AndroidSystemInstallation.engineMember], engine.sizeBytes > 0
++        else { throw NativePayloadPreflightError.invalidPayload }
++      }
+       var bootHeader: Data?
+       for (index, name) in ["boot.img", "root.img"].enumerated() {
+         guard let size = partitions[index + 1]["size"] as? String,
+@@ -105,8 +109,7 @@
+         else { throw NativePayloadPreflightError.invalidPartitions }
+         if let filesystem {
+           let header = try await archive.readPrefix(member, maximumBytes: 0x11000)
+-          let offset = index == 0 || filesystem == "ext4" ? 0x438 : 0x10040
+-          let magic = offset == 0x438 ? Data([0x53, 0xef]) : Data("_BHRfS_M".utf8)
++          let (offset, magic) = Self.magic(filesystem, boot: index == 0)
+           guard header.count >= offset + magic.count,
+             header.subdata(in: offset..<(offset + magic.count)) == magic
+           else { throw NativePayloadPreflightError.invalidFilesystem }
+@@ -201,6 +204,14 @@
+       return required.isEmpty
+     }
+ 
++    /// Android's Boot and Root images are only markers; its system is written
++    /// behind Root's during installation (`AndroidSystemInstallation`).
++    private static func magic(_ filesystem: String, boot: Bool) -> (offset: Int, magic: Data) {
++      if filesystem == "android" { return (0, Data((boot ? "INQBOOT1" : "INQROOT1").utf8)) }
++      return boot || filesystem == "ext4"
++        ? (0x438, Data([0x53, 0xef])) : (0x10040, Data("_BHRfS_M".utf8))
++    }
++
+     static func validateMetadata(
+       _ metadata: Data, payloadName: String
+     ) throws -> (template: [String: Any], icon: String, filesystem: String?) {
+diff --git a/macOS/Sources/AuroraAppleInstaller/NativeStage1Update.swift b/macOS/Sources/AuroraAppleInstaller/NativeStage1Update.swift
+index 5f738a0..0515008 100644
+--- a/macOS/Sources/AuroraAppleInstaller/NativeStage1Update.swift
++++ b/macOS/Sources/AuroraAppleInstaller/NativeStage1Update.swift
+@@ -41,7 +41,7 @@
+         return "The installation's startup volume has \(megabytes(available)) free, but updating "
+           + "the boot loader needs \(megabytes(required))."
+       case .missingStage2(let path):
+-        return "The EFI partition has no \(path) yet. Start Linux, install its updates, then "
++        return "The EFI partition has no \(path) yet. Start \(InstalledSystem.word), install its updates, then "
+           + "update the boot loader again."
+       }
+     }
+diff --git a/macOS/Sources/AuroraAppleInstallerApp/DesktopPreview.swift b/macOS/Sources/AuroraAppleInstallerApp/DesktopPreview.swift
+index 6627ac5..55c314a 100644
+--- a/macOS/Sources/AuroraAppleInstallerApp/DesktopPreview.swift
++++ b/macOS/Sources/AuroraAppleInstallerApp/DesktopPreview.swift
+@@ -74,11 +74,26 @@ private struct IllustratedDesktop: View {
+       case .topBar: drawTopBarDesktop(in: &context)
+       case .shell: drawShell(in: &context)
+       case .tiling: drawTilingDesktop(in: &context)
++      case .windows: drawWindowsDesktop(in: &context)
+       }
+     }
+     .aspectRatio(1.6, contentMode: .fit)
+   }
+ 
++  private func drawWindowsDesktop(in c: inout GraphicsContext) {
++    box(&c, 0, 0, 320, 200, Color(red: 0.13, green: 0.26, blue: 0.48))
++    box(&c, 40, 22, 156, 112, Color(white: 0.95), radius: 8)
++    box(&c, 40, 22, 156, 16, Color(white: 0.84), radius: 8)
++    box(&c, 150, 52, 130, 104, Color(white: 0.16), radius: 8)
++    box(&c, 150, 52, 130, 16, Color(white: 0.28), radius: 8)
++    box(&c, 0, 176, 320, 24, Color.black.opacity(0.45))
++    for index in 0..<5 {
++      box(
++        &c, 112 + CGFloat(index) * 20, 181, 14, 14,
++        index == 2 ? Color(red: 1, green: 0.82, blue: 0.2) : .white.opacity(0.85), radius: 7)
++    }
++  }
++
+   private func drawTilingDesktop(in c: inout GraphicsContext) {
+     box(&c, 0, 0, 320, 200, Color(red: 0.10, green: 0.12, blue: 0.16))
+     box(&c, 8, 8, 304, 16, Color(white: 0.08), radius: 5)
+diff --git a/macOS/Sources/AuroraAppleInstallerApp/Flavour/InstallerFlavour.swift b/macOS/Sources/AuroraAppleInstallerApp/Flavour/InstallerFlavour.swift
+index 45f2523..1855d23 100644
+--- a/macOS/Sources/AuroraAppleInstallerApp/Flavour/InstallerFlavour.swift
++++ b/macOS/Sources/AuroraAppleInstallerApp/Flavour/InstallerFlavour.swift
+@@ -334,9 +334,13 @@ struct InstallerFlavour: Sendable, Identifiable {
+     return targetOrder.compactMap { id in pool.first { $0.targetID == id } }
+   }
+ 
+-  /// What is left once the systems this flavour only links to are gone.
++  /// What is left once the systems this flavour only links to are gone, and
++  /// Android, which has its own window (`Sources/InquilineNative`).
+   func withoutExternalTargets(_ targets: [DistributionDescriptor]) -> [DistributionDescriptor] {
+-    targets.filter { target in !externalTargets.contains { $0.id == target.targetID } }
++    targets.filter { target in
++      !target.capabilities.contains(.fetchesSystem)
++        && !externalTargets.contains { $0.id == target.targetID }
++    }
+   }
+ 
+   /// The hero card's entry, when it is on offer.
+diff --git a/macOS/Sources/AuroraFirmware/TestRangeStore.swift b/macOS/Sources/AuroraFirmware/TestRangeStore.swift
+new file mode 100644
+index 0000000..6d1a895
+--- /dev/null
++++ b/macOS/Sources/AuroraFirmware/TestRangeStore.swift
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: MIT
++#if INQUILINE_TEST_KEEP
++  import Foundation
++
++  /// Test packages only; a release never contains this file's code. Keeps the
++  /// ranges read from Apple in a folder on this Mac, so that the next test
++  /// installation does not download them again. Off unless the folder exists.
++  /// Callers check what they get exactly as they check a download.
++  struct TestRangeStore: Sendable {
++    static let folder = URL(fileURLWithPath: "/Users/Shared/inquiline-test/apple")
++    let folder: URL
++
++    init(folder: URL = Self.folder) { self.folder = folder }
++
++    func wrap(_ exchange: HTTPExchange) -> HTTPExchange {
++      let store = self
++      return HTTPExchange(
++        perform: { request, validate, receive in
++          guard let file = store.file(for: request) else {
++            return try await exchange.perform(request, validate, receive)
++          }
++          if let (response, body) = store.read(file, request) {
++            try validate(response)
++            return try receive(body)
++          }
++          var range = "", body = Data()
++          try await exchange.perform(
++            request,
++            {
++              try validate($0)
++              range = $0.statusCode == 206 ? $0.value(forHTTPHeaderField: "Content-Range") ?? "" : ""
++            },
++            {
++              try receive($0)
++              body.append($0)
++            })
++          store.write(file, range: range, body)
++        }, sleep: exchange.sleep)
++    }
++
++    private func file(for request: URLRequest) -> URL? {
++      var isFolder: ObjCBool = false
++      guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder),
++        isFolder.boolValue, let url = request.url,
++        let range = request.value(forHTTPHeaderField: "Range")
++      else { return nil }
++      return folder.appendingPathComponent(Data((url.absoluteString + "\n" + range).utf8).sha256)
++    }
++
++    /// First line: Content-Range and the body's SHA-256; then the body.
++    private func read(_ file: URL, _ request: URLRequest) -> (HTTPURLResponse, Data)? {
++      guard let all = try? Data(contentsOf: file), let end = all.firstIndex(of: 10),
++        let head = String(data: all[..<end], encoding: .utf8)?.components(separatedBy: "|"),
++        head.count == 2, let url = request.url
++      else { return nil }
++      let body = Data(all[(end + 1)...])
++      guard body.sha256 == head[1],
++        let response = HTTPURLResponse(
++          url: url, statusCode: 206, httpVersion: "HTTP/1.1",
++          headerFields: ["Content-Range": head[0], "Content-Length": String(body.count)])
++      else { return nil }
++      return (response, body)
++    }
++
++    /// Only a complete answer is kept: Content-Range "bytes 5-9/100" needs 5 bytes.
++    private func write(_ file: URL, range: String, _ body: Data) {
++      let ends = range.dropFirst("bytes ".count).prefix { $0 != "/" }.split(separator: "-")
++        .compactMap { Int($0) }
++      guard ends.count == 2, ends[1] - ends[0] + 1 == body.count else { return }
++      try? (Data("\(range)|\(body.sha256)\n".utf8) + body).write(to: file, options: .atomic)
++    }
++  }
++#endif
+diff --git a/macOS/Sources/AuroraFirmware/Transport.swift b/macOS/Sources/AuroraFirmware/Transport.swift
+index 4801e1f..23f958b 100644
+--- a/macOS/Sources/AuroraFirmware/Transport.swift
++++ b/macOS/Sources/AuroraFirmware/Transport.swift
+@@ -297,11 +297,17 @@ struct HTTPExchange: Sendable {
+       -> Void
+   var sleep: @Sendable (Duration) async throws -> Void
+ 
+-  static let live = HTTPExchange(
++  private static let network = HTTPExchange(
+     perform: { request, validate, receive in
+       try await httpStream(request, validate: validate, receive: receive)
+     }, sleep: { try await Task.sleep(for: $0) })
+ 
++  #if INQUILINE_TEST_KEEP
++    static let live = TestRangeStore().wrap(network)
++  #else
++    static let live = network
++  #endif
++
+   /// Retries transient failures with backoff. Cancellation and every other
+   /// failure, and the last transient one, are thrown as they are. `label`
+   /// names the transfer in the installer's log.
+diff --git a/macOS/Sources/AuroraInstallerUXCore/DiskLayoutDisplay.swift b/macOS/Sources/AuroraInstallerUXCore/DiskLayoutDisplay.swift
+index a8c1a97..4794381 100644
+--- a/macOS/Sources/AuroraInstallerUXCore/DiskLayoutDisplay.swift
++++ b/macOS/Sources/AuroraInstallerUXCore/DiskLayoutDisplay.swift
+@@ -332,7 +332,7 @@
+       "These partitions don’t match an installation that can be reset."
+     public static let partialResetReason = "An unfinished installation can only be erased."
+     /// The row for EFI and Linux partitions with no startup volume.
+-    public static let unusedLinuxName = "Unused Linux partitions"
++    public static let unusedLinuxName = "Unused \(InstalledSystem.word) partitions"
+     public static let noStartupVolume = "no startup volume"
+     /// The row for a startup volume whose Linux is gone.
+     public static let leftoverName = "Leftover startup volume"
+@@ -361,7 +361,7 @@
+       func linuxName(_ region: NativeDiskLayout.Region) -> String {
+         if region.isLeftover { return Self.leftoverName }
+         if region.hasStartupVolume { return region.name }
+-        return canReclaimSpace(region) ? Self.unusedLinuxName : "Linux partitions"
++        return canReclaimSpace(region) ? Self.unusedLinuxName : "\(InstalledSystem.word) partitions"
+       }
+       func label(_ region: NativeDiskLayout.Region?) -> String? {
+         guard let region else { return nil }
+@@ -527,7 +527,7 @@
+     public static func removes(_ row: DiskLayoutDisplay.Row) -> String {
+       let size = PlainLanguage.bytes(row.bytes)
+       if row.kind == .aurora {
+-        return "Removes its startup volume, EFI partition and Linux partitions (\(size))."
++        return "Removes its startup volume, EFI partition and \(InstalledSystem.word) partitions (\(size))."
+       }
+       let count = row.eraseTarget?.memberUUIDs.count ?? 1
+       return count == 1
+diff --git a/macOS/Sources/AuroraInstallerUXCore/LiveInstallJournalModel.swift b/macOS/Sources/AuroraInstallerUXCore/LiveInstallJournalModel.swift
+index 432da96..02a395d 100644
+--- a/macOS/Sources/AuroraInstallerUXCore/LiveInstallJournalModel.swift
++++ b/macOS/Sources/AuroraInstallerUXCore/LiveInstallJournalModel.swift
+@@ -173,7 +173,7 @@
+     public var phaseTitle: String {
+       if isPreservedReset {
+         return checkpoints.contains { $0.identifier == "preserved-install-written" }
+-          ? "Finishing reset…" : "Resetting Linux…"
++          ? "Finishing reset…" : "Resetting \(InstalledSystem.word)…"
+       }
+       let eventPhase = Self.phase(forEvent: lastEventName)
+       let checkpointPhase = currentPhase
+diff --git a/macOS/Sources/AuroraInstallerUXCore/PlainLanguage.swift b/macOS/Sources/AuroraInstallerUXCore/PlainLanguage.swift
+index 8a06aff..ad2fc2f 100644
+--- a/macOS/Sources/AuroraInstallerUXCore/PlainLanguage.swift
++++ b/macOS/Sources/AuroraInstallerUXCore/PlainLanguage.swift
+@@ -24,7 +24,7 @@
+ 
+     // MARK: Screen A2 — Existing install
+ 
+-    public static let existingInstallHeadline = "Linux is already on this Mac"
++    public static let existingInstallHeadline = "\(InstalledSystem.word) is already on this Mac"
+ 
+     // MARK: Partitions on this Mac
+ 
+@@ -79,7 +79,7 @@
+     public static let planExperimentalAcknowledgement =
+       "I understand support for this Mac is experimental."
+     public static let planPreservedAcknowledgement =
+-      "I have a current backup, and I approve erasing Linux. Stage 1 and the partition sizes stay."
++      "I have a current backup, and I approve erasing \(InstalledSystem.word). Stage 1 and the partition sizes stay."
+     public static let planInstall = "Install"
+     public static let downloadingPackagesTitle = "Downloading Aurora"
+     public static let encryptLinuxDiskPassword =
+@@ -213,11 +213,11 @@
+       "Continue"
+     public static let partialInstallHeadline = "An unfinished installation is on this Mac"
+     public static let partialInstallDetail =
+-      "An earlier installation stopped partway. Erase Linux deletes its startup container and gives that space, and any free space after it, back to macOS. Then you can install again."
++      "An earlier installation stopped partway. Erase \(InstalledSystem.word) deletes its startup container and gives that space, and any free space after it, back to macOS. Then you can install again."
+     public static let startOverConfirmationTitle =
+       "Start over?"
+     public static let startOverConfirmationBody =
+-      "The installer stops this installation and lets you choose a system again. Its record and diagnostics are kept. The Linux partitions stay as this attempt left them, so Linux may not start until you install or reset it again."
++      "The installer stops this installation and lets you choose a system again. Its record and diagnostics are kept. The \(InstalledSystem.word) partitions stay as this attempt left them, so \(InstalledSystem.word) may not start until you install or reset it again."
+     public static let startOverConfirmationAction = "Start over"
+     public static let startOverFailed =
+       "Couldn’t start over. The disk wasn’t changed. If the installation is still running, let it finish."
+@@ -255,7 +255,7 @@
+     ]
+ 
+     /// Reset Linux keeps Stage 1 and its partitions: one stage replaces Linux.
+-    public static let resetSteps = ["Getting ready", "Checking your Mac", "Replacing Linux"]
++    public static let resetSteps = ["Getting ready", "Checking your Mac", "Replacing \(InstalledSystem.word)"]
+ 
+     /// The listed step a preparation check belongs to: the helper, the
+     /// download and the account are getting ready; firmware, the restore
+@@ -272,7 +272,7 @@
+       "Checking the installer helper",
+       "Handing the download to the helper",
+       "Checking your macOS account",
+-      "Checking the Linux image",
++      "Checking the \(InstalledSystem.word) image",
+       "Preparing firmware for this Mac",
+       "Checking Apple’s restore image",
+       "Planning the disk changes",
+@@ -331,7 +331,7 @@
+       case "apfs-target-prepared": "Disk space reserved for Aurora"
+       case "stub-and-esp-installed": "Boot files written"
+       case "recovery-handoff-prepared": "Ready to finish setup"
+-      case "preserved-install-written": "Linux and boot files replaced"
++      case "preserved-install-written": "\(InstalledSystem.word) and boot files replaced"
+       default: "Other activity (\(identifier))"
+       }
+     }
+@@ -342,7 +342,7 @@
+       case "apfs_preparation_started": "Started preparing disk space"
+       case "stub_and_esp_started": "Started writing boot files"
+       case "recovery_handoff_started": "Started preparing final setup"
+-      case "preserved_reinstall_started": "Started resetting Linux"
++      case "preserved_reinstall_started": "Started resetting \(InstalledSystem.word)"
+       default: "Other activity (\(name))"
+       }
+     }
+@@ -480,7 +480,7 @@
+     ]
+     public static let bootLoaderUpdateReviewTitle = "Review the boot loader update"
+     public static let bootLoaderUpdateReviewDetail =
+-      "Installs this release’s boot loader (Stage 1). Linux, its files, its partitions and the EFI partition stay as they are. You finish the update in Recovery with your macOS password."
++      "Installs this release’s boot loader (Stage 1). \(InstalledSystem.word), its files, its partitions and the EFI partition stay as they are. You finish the update in Recovery with your macOS password."
+     public static let bootLoaderUpdateAcknowledgement =
+       "I’ll finish the update in Recovery."
+     public static let bootLoaderUpdateHeadline = "Finish the update in Recovery"
+@@ -512,7 +512,7 @@
+     static func bootLoaderUpdateState(unchanged: Bool) -> String {
+       unchanged
+         ? "The disk wasn’t changed."
+-        : "Linux, its partitions and the EFI partition weren’t changed. The installation’s Recovery files may have been."
++        : "\(InstalledSystem.word), its partitions and the EFI partition weren’t changed. The installation’s Recovery files may have been."
+     }
+ 
+     // MARK: Screen F — Boot / completion
+@@ -651,7 +651,7 @@
+         return "Use Simulation → Test Channel in simulation mode"
+       }
+       if removalNeedsReview || showsRemoval {
+-        return "Finish or close Erase Linux to change channels"
++        return "Finish or close Erase \(InstalledSystem.word) to change channels"
+       }
+       if choosingSystem {
+         // No session yet, and none is needed: the choice only picks which
+@@ -979,7 +979,7 @@
+           plainDetail: cause,
+           technicalDetail: technicalDetail,
+           remedy:
+-            "\(bootLoaderUpdateRemedy) Or choose Erase Linux and install again. \(engineDiagnosticsLocation)"
++            "\(bootLoaderUpdateRemedy) Or choose Erase \(InstalledSystem.word) and install again. \(engineDiagnosticsLocation)"
+         )
+       case .bootLoaderUpdateRefused:
+         return FailureDisplay(
+@@ -1000,7 +1000,7 @@
+           technicalDetail: technicalDetail,
+           remedy: unchanged
+             ? "Choose Check again to start over."
+-            : "Erase the unfinished Linux installation, then choose Check again. \(engineDiagnosticsLocation)"
++            : "Erase the unfinished \(InstalledSystem.word) installation, then choose Check again. \(engineDiagnosticsLocation)"
+         )
+       case .macOSSpaceRequired:
+         return FailureDisplay(
+@@ -1326,7 +1326,7 @@
+               "Aurora needs \(bytes(required)). Only \(bytes(available)) can be freed safely. The disk wasn’t changed.",
+             technicalDetail: technical,
+             remedy:
+-              "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
++              "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old \(InstalledSystem.word) installation is on this Mac, Erase \(InstalledSystem.word) gives its space back."
+           )
+         case .noEligibleCandidate:
+           return FailureDisplay(
+diff --git a/macOS/Sources/InquilineNative/App.swift b/macOS/Sources/InquilineNative/App.swift
+new file mode 100644
+index 0000000..bf7f9bd
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/App.swift
+@@ -0,0 +1,69 @@
++import AppKit
++import AuroraAppleInstallerTrustCore
++import AuroraInstallerUXCore
++import SwiftUI
++
++@main
++struct InquilineNativeApp: App {
++  @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
++  @State private var model = Self.model()
++  @StateObject private var updates = AppUpdates(checks: !Self.practice)
++
++  static let android = AuroraInstallationSelection(.android)
++
++  /// `--practice`, development builds only: Aurora's simulation instead of this Mac.
++  static let practice: Bool = {
++    #if DEBUG
++      return CommandLine.arguments.contains("--practice")
++    #else
++      return false
++    #endif
++  }()
++
++  private static func model() -> Model {
++    #if DEBUG
++      if practice {
++        return Model(
++          environment: InstallerSimulationEnvironment(scenario: .success, delay: .milliseconds(700)),
++          readsMac: false)
++      }
++    #endif
++    return Model(environment: LiveInstallerEnvironment(selection: android))
++  }
++
++  init() {
++    #if DEBUG
++      Pictures.makeIfAsked()
++    #endif
++  }
++
++  var body: some Scene {
++    Window("Inquiline Native", id: "main") {
++      ContentView(model: model, updates: updates).frame(width: 540)
++    }
++    .windowResizability(.contentSize)
++  }
++}
++
++@MainActor
++final class AppDelegate: NSObject, NSApplicationDelegate {
++  func applicationWillFinishLaunching(_ notification: Notification) {
++    let store = InstallerLogStore.shared
++    InstallerLog.setProcessBuffer(store.buffer)
++    if let directory = InstallerLogFile.defaultDirectory() {
++      store.persist(to: InstallerLogFile(directory: directory))
++    }
++  }
++
++  func applicationDidFinishLaunching(_ notification: Notification) {
++    // The shutdown for Startup Options must not bring the app back by itself.
++    NSApp.disableRelaunchOnLogin()
++  }
++
++  // An installation or removal belongs to Aurora's service and goes on without the window.
++  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
++
++  func applicationWillTerminate(_ notification: Notification) {
++    StubPrefetchOrchestrator.shared.cancelForQuit()
++  }
++}
+diff --git a/macOS/Sources/InquilineNative/Aurora/InstallerAppError.swift b/macOS/Sources/InquilineNative/Aurora/InstallerAppError.swift
+new file mode 120000
+index 0000000..0260636
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/InstallerAppError.swift
+@@ -0,0 +1 @@
++../../AuroraAppleInstallerApp/InstallerAppError.swift
+\ No newline at end of file
+diff --git a/macOS/Sources/InquilineNative/Aurora/InstallerHelperSetup.swift b/macOS/Sources/InquilineNative/Aurora/InstallerHelperSetup.swift
+new file mode 120000
+index 0000000..561f1f6
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/InstallerHelperSetup.swift
+@@ -0,0 +1 @@
++../../AuroraAppleInstallerApp/InstallerHelperSetup.swift
+\ No newline at end of file
+diff --git a/macOS/Sources/InquilineNative/Aurora/InstallerResources.swift b/macOS/Sources/InquilineNative/Aurora/InstallerResources.swift
+new file mode 120000
+index 0000000..42173ee
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/InstallerResources.swift
+@@ -0,0 +1 @@
++../../AuroraAppleInstallerApp/InstallerResources.swift
+\ No newline at end of file
+diff --git a/macOS/Sources/InquilineNative/Aurora/KeyboardLayout.swift b/macOS/Sources/InquilineNative/Aurora/KeyboardLayout.swift
+new file mode 120000
+index 0000000..2fc1bcb
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/KeyboardLayout.swift
+@@ -0,0 +1 @@
++../../AuroraAppleInstallerApp/KeyboardLayout.swift
+\ No newline at end of file
+diff --git a/macOS/Sources/InquilineNative/Aurora/LiveInstallerEnvironment.swift b/macOS/Sources/InquilineNative/Aurora/LiveInstallerEnvironment.swift
+new file mode 120000
+index 0000000..4d45431
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/LiveInstallerEnvironment.swift
+@@ -0,0 +1 @@
++../../AuroraAppleInstallerApp/LiveInstallerEnvironment.swift
+\ No newline at end of file
+diff --git a/macOS/Sources/InquilineNative/Aurora/RemovalOutcomeProbe.swift b/macOS/Sources/InquilineNative/Aurora/RemovalOutcomeProbe.swift
+new file mode 120000
+index 0000000..04ab34d
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/RemovalOutcomeProbe.swift
+@@ -0,0 +1 @@
++../../AuroraAppleInstallerApp/RemovalOutcomeProbe.swift
+\ No newline at end of file
+diff --git a/macOS/Sources/InquilineNative/Aurora/Unused.swift b/macOS/Sources/InquilineNative/Aurora/Unused.swift
+new file mode 100644
+index 0000000..472f874
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Aurora/Unused.swift
+@@ -0,0 +1,18 @@
++import AuroraAppleInstallerTrustCore
++import Foundation
++
++/// Aurora's installer can send an install report to its makers. This app has
++/// no such thing: nothing about the installation leaves the Mac.
++enum InstallStatsSender {
++  static func send(_ body: Data) async -> Bool { false }
++}
++
++/// The window shows no volume icons.
++enum VolumeIconLocator {
++  static func iconFile(forVolumeUUID uuid: String) -> URL? { nil }
++}
++
++/// Aurora's window tells its targets apart by this name.
++extension DistributionDescriptor {
++  var targetID: String { id }
++}
+diff --git a/macOS/Sources/InquilineNative/ContentView.swift b/macOS/Sources/InquilineNative/ContentView.swift
+new file mode 100644
+index 0000000..1d89bd1
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/ContentView.swift
+@@ -0,0 +1,437 @@
++import AuroraInstallerUXCore
++import SwiftUI
++
++struct ContentView: View {
++  @Bindable var model: Model
++  @ObservedObject var updates: AppUpdates
++  @State private var confirmInstall = false
++  @State private var password = ""
++
++  private var android: InstalledAndroid? { model.android }
++  /// The installation's list, from the first check to the restart.
++  private var showsSteps: Bool { model.installing && model.failure == nil }
++  /// Android is on the disk, finished or not.
++  private var present: Bool { android != nil || model.waitsForOwner }
++
++  var body: some View {
++    Form {
++      Section { header }
++      if let failure = model.failure { stopped(failure) }
++      if showsSteps {
++        steps
++      } else if let obstacle = model.obstacle {
++        Section {
++          Text(obstacle.text).foregroundStyle(.secondary)
++          if let (title, url) = obstacle.link {
++            HStack { Spacer(); Button(title) { NSWorkspace.shared.open(url) } }
++          }
++        }
++      } else if android == nil, let layout = model.layout, layout.options.count > 1 {
++        place(layout)
++      }
++      if !showsSteps {
++        if model.waitsForOwner {
++          Section { finishStep }
++        } else if model.incomplete {
++          Section {
++            Text("The installation did not finish. Remove Android, then install it again.")
++              .foregroundStyle(.secondary)
++          }
++        }
++      }
++      if android != nil, !showsSteps { installedSection }
++      updateSection
++    }
++    .formStyle(.grouped)
++    .scrollDisabled(true)
++    .fixedSize(horizontal: false, vertical: true)
++    .task { await model.start() }
++    .onReceive(
++      NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
++    ) { _ in Task { await model.returned() } }
++    .onChange(of: model.session.phase, initial: true) { model.phaseChanged() }
++    .alert("Install Android?", isPresented: $confirmInstall) {
++      Button("Install") { model.install() }
++      Button("Cancel", role: .cancel) {}
++    } message: {
++      Text(
++        "Android comes from Google and this Mac's startup files from Apple, about 8 GB together. You choose how much space Android gets first; nothing on the disk changes until then.\n\nBack up your Mac first. Android's screen lock is not backed by a security chip here, so it protects less than macOS does."
++      )
++    }
++    .alert(
++      installTitle, isPresented: shown(model.credentials != nil) { model.session.dismissCredentials() }
++    ) {
++      passwordField
++      Button(model.credentials?.kind == .install ? "Install" : "Continue") { model.submit(take()) }
++        .disabled(password.isEmpty)
++      Button("Cancel", role: .cancel) {
++        password = ""
++        model.session.dismissCredentials()
++      }
++    } message: {
++      Text(installMessage)
++    }
++    .alert("Update Android?", isPresented: $model.askDrivers) {
++      Button("Update") { model.updateDrivers() }
++      Button("Cancel", role: .cancel) {}
++    } message: {
++      Text(
++        "Android gets the newer Mac drivers that came with this version of Inquiline Native. Your Android apps and data stay. It takes about a minute, and macOS asks for your password."
++      )
++    }
++    .alert("Remove Android?", isPresented: $model.askRemove) {
++      passwordField
++      Button("Remove", role: .destructive) { model.remove(take()) }.disabled(password.isEmpty)
++      Button("Cancel", role: .cancel) { password = "" }
++    } message: {
++      Text(
++        "Android and all its data are deleted, along with its startup volume, and its space goes back to macOS. This cannot be undone.\n\nEnter your Mac password to allow this."
++      )
++    }
++    .alert("Return the free space to macOS?", isPresented: $model.askReturn) {
++      passwordField
++      Button("Return") { model.returnSpace(take()) }.disabled(password.isEmpty)
++      Button("Cancel", role: .cancel) { password = "" }
++    } message: {
++      Text("macOS grows into the unused space next to it. Nothing is deleted.\n\nEnter your Mac password to allow this.")
++    }
++    .alert("Choose the startup disk", isPresented: $model.askStartupDisk) {
++      passwordField
++      Button("Shut Down") { model.shutDown(password: take()) }.disabled(password.isEmpty)
++      Button("Cancel", role: .cancel) { password = "" }
++    } message: {
++      Text(
++        "Your Mac would start another system next. With your password, “\(InstalledAndroid.currentName)” is chosen again. Then the Mac shuts down."
++      )
++    }
++    .alert(model.message ?? "", isPresented: shown(model.message != nil) { model.message = nil }) {
++      Button("OK") {}
++    }
++  }
++
++  // MARK: Header
++
++  private var header: some View {
++    HStack(spacing: 14) {
++      Image(nsImage: NSApplication.shared.applicationIconImage)
++        .resizable()
++        .frame(width: 56, height: 56)
++      VStack(alignment: .leading, spacing: 2) {
++        Text(present ? "Android 17" : "Android is not installed")
++          .font(.title3.weight(.semibold))
++        Text(
++          !present
++            ? "Installs next to macOS. Both stay."
++            : android?.ready == true
++              ? "You can also hold the power button while the Mac starts and choose “\(android!.name)”."
++              : "Not ready to start yet."
++        )
++        .foregroundStyle(.secondary)
++      }
++      Spacer()
++      headerButton
++    }
++    .padding(.vertical, 4)
++  }
++
++  @ViewBuilder private var headerButton: some View {
++    if model.installing {
++      if model.canCancel { Button("Cancel") { model.cancelInstall() } }
++    } else if android?.ready == true {
++      if model.restarting {
++        ProgressView().controlSize(.small)
++      } else {
++        Button("Restart to Android…") { model.restartToAndroid() }
++          .buttonStyle(.borderedProminent)
++          .controlSize(.large)
++          .disabled(model.removing || model.driverStep != .waiting)
++      }
++    } else if !present, model.failure == nil {
++      Button("Install") { confirmInstall = true }
++        .buttonStyle(.borderedProminent)
++        .controlSize(.large)
++        .disabled(!model.canInstall)
++    }
++  }
++
++  // MARK: Installing
++
++  /// More than one place on the disk: which one Android gets.
++  private func place(_ layout: DiskLayoutDisplay) -> some View {
++    Section {
++      Picker(
++        "Install Android in",
++        selection: Binding(
++          get: { model.chosenPlace?.id ?? "" }, set: { model.place = $0 })
++      ) {
++        ForEach(layout.options) { option in
++          Text(
++            option.kind == .freeSpace
++              ? "Free space, \(Model.gb(option.maximumBytes))"
++              : "Space from \(layout.macOSRows.count > 1 ? option.title.replacingOccurrences(of: "Shrink ", with: "") : "macOS")"
++          ).tag(option.id)
++        }
++      }
++      if let space = model.returnable {
++        LabeledContent {
++          if model.removing {
++            ProgressView().controlSize(.small)
++          } else {
++            Button("Return to macOS…") { model.askReturn = true }
++          }
++        } label: {
++          Text("\(Model.gb(space)) next to macOS is not used")
++        }
++      }
++    }
++  }
++
++  @ViewBuilder private var steps: some View {
++    Section("Installation") {
++      if let plan = model.plan {
++        if plan.isResizable { share(plan) } else {
++          LabeledContent {
++            Button("Install…") { model.approve() }
++              .buttonStyle(.borderedProminent).disabled(!model.canStart)
++          } label: {
++            Text("Share disk space")
++            Text("Android gets the free \(Model.gb(plan.auroraBytes)). macOS stays as it is.\n\nHave a current backup before you install. Not every Mac model has been tried yet, so yours may be untested.")
++          }
++        }
++      } else {
++        row(
++          "Share disk space", model.preparing ? "Checking this Mac" : nil,
++          model.preparing ? .running(nil) : model.busy || model.waitsForOwner ? .done : .waiting)
++      }
++      row(
++        "Download startup files", "From Apple and Inquiline", model.startupFiles,
++        retry: model.continueDownload)
++      row("Make room next to macOS", isRunning(model.makingRoom) ? model.detail : nil, model.makingRoom)
++      row("Install Android", isRunning(model.writing) ? model.detail : model.writing == .waiting ? "From Google" : nil, model.writing)
++      if model.waitsForOwner {
++        finishStep
++      } else {
++        row("Finish in Startup Options", "Once, with the power button", .waiting)
++      }
++      if model.busy {
++        Text(
++          model.note
++            ?? "Keep the Mac on and plugged in. You can close this window: the installation goes on, and this app shows it again when you open it."
++        )
++        .font(.footnote).foregroundStyle(.secondary)
++      }
++    }
++  }
++
++  private func share(_ plan: PlanDisplay) -> some View {
++    let whole = Double(plan.macOSBytes(for: 0))
++    let lowest = whole - Double(plan.maximumBytes)
++    let highest = whole - Double(plan.minimumBytes)
++    let mac = min(max(model.macDraft ?? whole - Double(plan.auroraBytes), lowest), highest)
++    return VStack(alignment: .leading, spacing: 10) {
++      Text("Share disk space")
++      HStack(spacing: 14) {
++        side("macOS", mac)
++        Slider(
++          value: Binding(get: { mac }, set: { model.macDraft = $0 }), in: lowest...highest
++        ) { editing in
++          model.session.setSizeEditing(editing)
++          if !editing { model.chooseSize() }
++        }
++        .labelsHidden()
++        side("Android", whole - mac)
++      }
++      Text(
++        "macOS keeps the space it uses and room for its updates. Your files and apps stay as they are.\n\nHave a current backup before you install. Not every Mac model has been tried yet, so yours may be untested."
++      )
++      .font(.footnote).foregroundStyle(.secondary)
++      HStack {
++        Spacer()
++        if model.session.isBusy { ProgressView().controlSize(.small) }
++        Button("Install…") { model.approve() }
++          .buttonStyle(.borderedProminent).disabled(!model.canStart)
++      }
++    }
++    .padding(.vertical, 4)
++  }
++
++  private func side(_ name: String, _ bytes: Double) -> some View {
++    VStack(spacing: 1) {
++      Text(name)
++      Text(Model.gb(UInt64(max(0, bytes)))).foregroundStyle(.secondary).monospacedDigit()
++    }
++    .font(.callout)
++    .frame(minWidth: 64)
++  }
++
++  private func isRunning(_ step: Step) -> Bool {
++    if case .running = step { return true }
++    return false
++  }
++
++  private func row(
++    _ title: String, _ detail: String?, _ step: Step, retry: (() -> Void)? = nil
++  ) -> some View {
++    LabeledContent {
++      switch step {
++      case .waiting:
++        Text("Waiting").foregroundStyle(.tertiary)
++      case .running(let share?):
++        HStack(spacing: 8) {
++          Text("\(Int(share * 100))%").monospacedDigit().foregroundStyle(.secondary)
++          ProgressView(value: share).frame(width: 120)
++        }
++      case .running(nil):
++        ProgressView().controlSize(.small)
++      case .done:
++        Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
++          .accessibilityLabel("Done")
++      case .failed(let why):
++        Text(why).foregroundStyle(.secondary).lineLimit(2)
++        if let retry { Button("Continue", action: retry) }
++      }
++    } label: {
++      Text(title)
++      if let detail { Text(detail) }
++    }
++  }
++
++  private var finishStep: some View {
++    VStack(alignment: .leading, spacing: 8) {
++      Text("Finish in Startup Options")
++      Text(
++        "1. Shut down the Mac and wait 10 seconds. A restart does not work for this step.\n2. Press and hold the power button until “Loading startup options” appears.\n3. Choose “\(android?.name ?? InstalledAndroid.currentName)” and follow the steps on screen. Your Mac password is asked again there: Apple requires the owner to approve a new system in Recovery.\n\nDo this now: until it is finished, the Mac does not start macOS by itself. If you see “macOS needs to be reinstalled”, don't reinstall: turn the Mac off and start again at step 2."
++      )
++      .font(.footnote).foregroundStyle(.secondary)
++      .fixedSize(horizontal: false, vertical: true)
++      HStack {
++        Spacer()
++        if model.shuttingDown { ProgressView().controlSize(.small) }
++        Button("Shut Down…") { model.shutDown() }
++          .buttonStyle(.borderedProminent).disabled(model.shuttingDown || model.removing)
++      }
++    }
++    .padding(.vertical, 4)
++  }
++
++  /// The installation stopped: what happened, and what can be done.
++  private func stopped(_ failure: FailureDisplay) -> some View {
++    Section {
++      Text(Model.text(failure)).textSelection(.enabled)
++      HStack {
++        Spacer()
++        if model.session.isBusy { ProgressView().controlSize(.small) }
++        ForEach(model.remedies.reversed(), id: \.self) { remedy in
++          let button = Button(title(remedy)) { model.take(remedy) }.disabled(model.session.isBusy)
++          if remedy == model.remedies.first {
++            button.buttonStyle(.borderedProminent)
++          } else {
++            button
++          }
++        }
++      }
++    }
++  }
++
++  private func title(_ remedy: Model.Remedy) -> String {
++    switch remedy {
++    case .resume: "Continue…"
++    case .replan: "Check Space Again"
++    case .startOver: "Start Over"
++    case .check: "Check Again"
++    }
++  }
++
++  // MARK: Installed
++
++  private var installedSection: some View {
++    Section {
++      driverRow
++      LabeledContent {
++        if model.removing {
++          ProgressView().controlSize(.small)
++        } else {
++          Button("Remove…", role: .destructive) { model.askRemove = true }
++            .disabled(model.driverStep != .waiting || model.busy)
++        }
++      } label: {
++        Text("Remove Android")
++        Text(model.removing ? "Removing… Keep the Mac on." : "Its space goes back to macOS.")
++      }
++    }
++  }
++
++  /// Android's drivers, only while there is something to do.
++  @ViewBuilder private var driverRow: some View {
++    if isRunning(model.driverStep) {
++      row("Updating Android", model.driverDetail, model.driverStep)
++    } else if model.driversReady, updates.available == nil {  // a newer app comes first
++      LabeledContent {
++        Button("Update…") { model.askDrivers = true }
++          .buttonStyle(.borderedProminent).disabled(model.removing)
++      } label: {
++        Text("Finish the update")
++        Text("Android gets the new Mac drivers. Your apps and data stay.")
++      }
++    }
++  }
++
++  private var updateSection: some View {
++    Section {
++      LabeledContent {
++        Button(updates.available == nil ? "Check for Updates…" : "Update…") { updates.check() }
++      } label: {
++        Text(
++          "Inquiline Native \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")"
++        )
++        if let version = updates.available { Text("Version \(version) is available") }
++      }
++      // The author's GitHub Sponsors page, in the browser (the same one Inquiline opens).
++      LabeledContent("Support development") {
++        Button("Sponsor…") {
++          NSWorkspace.shared.open(URL(string: "https://github.com/sponsors/mehmedian")!)
++        }
++      }
++    }
++  }
++
++  // MARK: Passwords
++
++  private var passwordField: some View {
++    SecureField("Password for \(NSFullUserName())", text: $password)
++  }
++
++  private func take() -> String {
++    defer { password = "" }
++    return password
++  }
++
++  private var installTitle: String {
++    model.credentials?.kind == .install
++      ? "Install Android on this disk?" : "Continue the installation?"
++  }
++
++  private var installMessage: String {
++    let ask =
++      switch model.credentials?.error {
++      case .credentialsRejected: "The password is not correct. Try again."
++      case .notAdministrator: Model.ours(PlainLanguage.authorizeNotAdministrator)
++      case .helperBusy: Model.ours(PlainLanguage.authorizeHelperBusy)
++      case .helperSetupCancelled, .helperSetupFailed:
++        Model.ours(PlainLanguage.authorizeHelperFailed)
++      case .helperSwitchedOff, nil:
++        model.credentials?.helperSwitchedOff == true
++          ? "Inquiline Native's background service is off in Login Items. Your password turns it on again and allows this."
++          : "Enter your Mac password to allow this."
++      }
++    guard let plan = model.plan, model.credentials?.kind == .install else { return ask }
++    return
++      "macOS gets \(Model.gb(plan.macOSBytes(for: plan.auroraBytes))) and Android \(Model.gb(plan.auroraBytes)). Your files and apps stay as they are. Keep the Mac on and plugged in.\n\n"
++      + ask
++  }
++
++  private func shown(_ value: Bool, dismiss: @escaping () -> Void) -> Binding<Bool> {
++    // The alert's own buttons say what happens; only an OK clears its text here.
++    Binding(get: { value }, set: { if !$0, model.credentials == nil { dismiss() } })
++  }
++}
+diff --git a/macOS/Sources/InquilineNative/Engine.swift b/macOS/Sources/InquilineNative/Engine.swift
+new file mode 100644
+index 0000000..7d08e37
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Engine.swift
+@@ -0,0 +1,128 @@
++import Foundation
++
++/// Our own engine, packed in the signed package for Aurora's installer, which runs it for an installation.
++/// Here it writes newer drivers into an installed Android, and `bless` starts Android once.
++enum Engine {
++    /// The package this app carries for Aurora's installer.
++    static var package: URL? {
++        let folder = Bundle.main.resourceURL!.appendingPathComponent("Artifacts")
++        return (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil))?
++            .first { $0.pathExtension == "zip" }
++    }
++    static let updateEvents = URL(fileURLWithPath: "/var/tmp/inquiline-update.jsonl")
++    static let updateLog = "/var/tmp/inquiline-update.log"
++
++    /// Whether the engine is changing the disk right now (also when an earlier run of the app started it).
++    static var isRunning: Bool {
++        let p = Process()
++        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
++        // The shell that unpacks the engine first counts too; in its command line a quote follows the name.
++        p.arguments = ["-f", #"core/run\.py"? --json"#]
++        p.standardOutput = Pipe()
++        guard (try? p.run()) != nil else { return false }
++        p.waitUntilExit()
++        return p.terminationStatus == 0
++    }
++
++    /// Writes this app's drivers into the installed Android, in the background. macOS asks for the password.
++    static func startUpdate() throws {
++        guard let package else { throw Failure("This copy of Inquiline Native is damaged. Download it again.") }
++        let run = "D=$(mktemp -d /private/var/tmp/inquiline-engine.XXXXXX) && " +
++            "unzip -p \(q(package.path)) android/engine.tar.xz | tar -xJof - -C \"$D\" && " +
++            "INQ_ALLOW_REAL_DISK=1 \"$D/python/bin/python3\" -I -B \"$D/core/run.py\" --json update --internal; rm -rf \"$D\""
++        let cmd = "rm -f \(q(updateEvents.path)) \(q(updateLog)); trap '' HUP; " +
++            "(\(run)) > \(q(updateEvents.path)) 2> \(q(updateLog)) < /dev/null &"
++        let p = Process()
++        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
++        p.arguments = ["-e", "do shell script \(quoted(cmd)) with administrator privileges"]
++        let err = Pipe(); p.standardError = err
++        try p.run()
++        let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
++        p.waitUntilExit()
++        if p.terminationStatus != 0 {
++            throw Failure(msg.contains("-128") ? "" : "Could not start the update.")
++        }
++    }
++
++    private static func quoted(_ s: String) -> String {
++        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
++    }
++
++    static func updateStatus() -> Status? {
++        let alive = isRunning       // asked first: it may finish while its events are being read
++        let r = status(events: updateEvents, log: updateLog, steps: [
++            ("firmware", 0.00, "Preparing"), ("policy", 0.05, "Building the security policy"),
++            ("speakers", 0.35, "Setting up the speakers"), ("vendor", 0.45, "Adding Mac drivers"), ("initrd", 0.70, "Preparing startup"),
++            ("write-vendor", 0.75, "Writing drivers"), ("esp", 0.95, "Finishing")])
++        // The Mac may have been switched off in the middle: then nothing runs any more.
++        if case .running? = r, !alive { return .failed("The update was interrupted. Android still works; update again.") }
++        return r
++    }
++
++    private static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
++
++    /// Selects Android for the next start only, with Apple's own `bless`; macOS stays the default.
++    /// Android's startup volume got its boot policy during the install, so root is enough here and
++    /// macOS's own password prompt does the job: the app never sees the password.
++    /// If the default changed all the same, it is put back and nothing restarts.
++    static func nextStartScript(device: String) -> String {
++        "PATH=/usr/bin:/bin:/usr/sbin:/sbin; " +
++        // Read from the list: asking nvram for this variable by name fails.
++        "default() { nvram -p | grep '^boot-volume'; }; before=$(default); [ -n \"$before\" ] || exit 5; " +
++        "bless --device /dev/\(q(device)) --setBoot --nextonly < /dev/null 2>&1 || exit 3; " +
++        "[ \"$(default)\" = \"$before\" ] && exit 0; " +
++        "bless --mount / --setBoot < /dev/null 2>&1; [ \"$(default)\" = \"$before\" ] && exit 4; exit 6"
++    }
++
++    /// Returns false when the user cancelled macOS's password prompt.
++    static func startAndroidNext(device: String) throws -> Bool {
++        let p = Process()
++        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
++        p.arguments = ["-e", "do shell script \(quoted(nextStartScript(device: device))) with prompt " +
++            "\"Inquiline Native restarts this Mac into Android once. The start after that opens macOS again.\" with administrator privileges"]
++        let err = Pipe(); p.standardError = err
++        try p.run()
++        let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
++        p.waitUntilExit()
++        if p.terminationStatus == 0 { return true }
++        if msg.contains("(-128)") { return false }
++        if msg.contains("(4)") { throw Failure("macOS could not select Android for one start only, so nothing was changed.") }
++        if msg.contains("(5)") { throw Failure("The default startup system could not be read, so nothing was changed.") }
++        if msg.contains("(6)") { throw Failure("Android became the default startup system. To change it back, choose macOS in System Settings > General > Startup Disk.") }
++        throw Failure("macOS did not accept Android as the next startup system. Nothing was changed.\n\n" + msg)
++    }
++
++    enum Status: Sendable { case running(Double, String), done, failed(String) }
++
++    private static func status(events: URL, log: String, steps order: [(String, Double, String)]) -> Status? {
++        guard let text = try? String(contentsOf: events, encoding: .utf8) else { return nil }
++        var result: Status = .running(0, "Starting")
++        for line in text.split(separator: "\n") {
++            guard let d = line.data(using: .utf8),
++                  let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
++                  let kind = j["event"] as? String else { continue }
++            switch kind {
++            case "step":
++                if let n = j["name"] as? String, let s = order.first(where: { $0.0 == n }) {
++                    result = .running(s.1, s.2)
++                }
++            case "progress":
++                if let done = (j["done"] as? NSNumber)?.doubleValue, let total = (j["total"] as? NSNumber)?.doubleValue, total > 0 {
++                    result = .running(0.05 + 0.8 * done / total, "Writing Android")
++                }
++            case "done": result = .done
++            case "error": result = .failed((j["message"] as? String) ?? "Error")
++            default: break
++            }
++        }
++        if case .running = result, let err = try? String(contentsOfFile: log, encoding: .utf8) {
++            // Died with a Python error, or never started (nothing on stdout, something on stderr).
++            let age = (try? FileManager.default.attributesOfItem(atPath: events.path)[.modificationDate] as? Date)
++                .map { -$0.timeIntervalSinceNow } ?? 0
++            if err.contains("Traceback") || (text.isEmpty && !err.isEmpty && age > 15) {
++                result = .failed("It stopped unexpectedly.")
++            }
++        }
++        return result
++    }
++}
+diff --git a/macOS/Sources/InquilineNative/Installed.swift b/macOS/Sources/InquilineNative/Installed.swift
+new file mode 100644
+index 0000000..9074e11
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Installed.swift
+@@ -0,0 +1,75 @@
++import Foundation
++
++struct Failure: LocalizedError {
++  let errorDescription: String?
++  init(_ message: String) { errorDescription = message }
++}
++
++/// The Android on this Mac, read without administrator rights.
++struct InstalledAndroid: Equatable, Sendable {
++  /// The startup volume's name, which Startup Options shows.
++  let name: String
++  /// The startup volume, e.g. disk2s2. Looked up when needed: it changes between starts.
++  let device: String
++  /// The partition UUID of its startup container.
++  let containerUUID: String?
++  /// The owner has finished it in Startup Options: Android can start.
++  let ready: Bool
++  /// Installed by version 0.1 or 0.2, with the first installer.
++  var isEarlier: Bool { name == Self.earlierName }
++
++  static let currentName = "Inquiline Native"
++  static let earlierName = "InquilineOS"
++
++  static func read() -> InstalledAndroid? {
++    let containers = plist("/usr/sbin/diskutil", ["apfs", "list", "-plist"])?["Containers"]
++      as? [[String: Any]] ?? []
++    for container in containers {
++      for volume in container["Volumes"] as? [[String: Any]] ?? [] {
++        guard let name = volume["Name"] as? String, [currentName, earlierName].contains(name),
++          let device = volume["DeviceIdentifier"] as? String
++        else { continue }
++        let store = (container["PhysicalStores"] as? [[String: Any]])?.first
++        return InstalledAndroid(
++          name: name, device: device, containerUUID: store?["DiskUUID"] as? String,
++          ready: finished(device))
++      }
++    }
++    return nil
++  }
++
++  /// The step in Startup Options ends by taking away the marker that makes the
++  /// volume open Recovery, and by making macOS the startup disk again.
++  private static func finished(_ device: String) -> Bool {
++    guard let info = plist("/usr/sbin/diskutil", ["info", "-plist", device]) else { return false }
++    if let mount = info["MountPoint"] as? String, !mount.isEmpty {
++      let files = FileManager.default
++      return !files.fileExists(atPath: mount + "/.IAPhysicalMedia")
++        && files.fileExists(atPath: mount + "/System/Library/CoreServices/SystemVersion.plist")
++    }
++    guard let group = info["APFSVolumeGroupID"] as? String,
++      let startup = output("/usr/sbin/nvram", ["-p"])?.split(separator: "\n")
++        .first(where: { $0.hasPrefix("boot-volume") })
++    else { return false }
++    return !startup.uppercased().contains(group.uppercased())
++  }
++
++  static func plist(_ tool: String, _ arguments: [String]) -> [String: Any]? {
++    guard let text = output(tool, arguments) else { return nil }
++    return try? PropertyListSerialization.propertyList(from: Data(text.utf8), format: nil)
++      as? [String: Any]
++  }
++
++  static func output(_ tool: String, _ arguments: [String]) -> String? {
++    let process = Process()
++    process.executableURL = URL(fileURLWithPath: tool)
++    process.arguments = arguments
++    let pipe = Pipe()
++    process.standardOutput = pipe
++    process.standardError = FileHandle.nullDevice
++    guard (try? process.run()) != nil else { return nil }
++    let data = pipe.fileHandleForReading.readDataToEndOfFile()
++    process.waitUntilExit()
++    return String(decoding: data, as: UTF8.self)
++  }
++}
+diff --git a/macOS/Sources/InquilineNative/Model.swift b/macOS/Sources/InquilineNative/Model.swift
+new file mode 100644
+index 0000000..1b1d17e
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Model.swift
+@@ -0,0 +1,653 @@
++import AppKit
++import AuroraAppleInstallerTrustCore
++import AuroraInstallerUXCore
++import Observation
++import RecoveryAccountCore
++import SwiftUI
++
++/// One line of the installation's list.
++enum Step: Equatable {
++  case waiting
++  /// The share that is done, or nil while that isn't known.
++  case running(Double?)
++  case done
++  case failed(String)
++}
++
++/// Joins the window to Aurora's installer. Aurora decides everything about the
++/// Mac and its disk; the window only shows it and passes the person's choices on.
++@MainActor @Observable
++final class Model {
++  let session: InstallerSession
++  private(set) var android: InstalledAndroid?
++  /// The disk has been read at least once.
++  private(set) var known = false
++  /// A sentence for a plain alert.
++  var message: String?
++
++  /// The person pressed Install and hasn't cancelled.
++  private(set) var installing = false
++  /// Where Android goes when there is more than one place.
++  var place: String?
++  /// The macOS share the slider shows, in bytes, while it is being moved.
++  var macDraft: Double?
++
++  var askRemove = false
++  var askReturn = false
++  private(set) var removing = false
++
++  private(set) var driversReady = false
++  var askDrivers = false
++  private var askedDrivers = false
++  private(set) var driverStep = Step.waiting
++  private(set) var driverDetail: String?
++
++  private(set) var restarting = false
++  private(set) var shuttingDown = false
++  /// macOS must choose the new system as the startup disk again, with the password.
++  var askStartupDisk = false
++
++  private let readsMac: Bool
++
++  /// - Parameter fixed: the Android to show instead of reading this Mac, for pictures of the window.
++  init(
++    environment: any InstallerEnvironment, readsMac: Bool = true, fixed: InstalledAndroid? = nil,
++    driversReady: Bool = false
++  ) {
++    session = InstallerSession(environment: environment, allowsEncryption: false)
++    session.setSharesInstallStats(false)
++    self.readsMac = readsMac
++    if !readsMac {
++      android = fixed
++      self.driversReady = driversReady
++      known = true
++    }
++  }
++
++  // MARK: Reading the Mac
++
++  private var started = false
++
++  func start() async {
++    guard !started else { return }
++    started = true
++    await refresh()
++    await check()
++  }
++
++  func refresh() async {
++    guard readsMac, !removing else { return }
++    let found = await Task.detached { InstalledAndroid.read() }.value
++    android = found
++    known = true
++    guard found?.ready == true else {
++      driversReady = false
++      return
++    }
++    let running = await Task.detached { Engine.isRunning }.value
++    driversReady = Kit.updateReady
++    if driverStep == .waiting {
++      if running, case .running? = Engine.updateStatus() {
++        watchDrivers()
++      } else if driversReady, !askedDrivers, !running {
++        askedDrivers = true
++        askDrivers = true
++      }
++    }
++  }
++
++  /// Aurora looks at the Mac: its model, the disk, an installation in progress.
++  func check() async {
++    guard session.canInspect else { return }
++    await session.inspect()
++  }
++
++  /// The window became active again: the disk may have changed meanwhile.
++  func returned() async {
++    await refresh()
++    guard !installing, !busy, askRemove == false else { return }
++    switch session.phase {
++    case .welcome, .partitions, .unsupported: await check()
++    default: break
++    }
++  }
++
++  /// Aurora's service is changing the disk.
++  var busy: Bool {
++    if removing { return true }
++    if case .installing = session.phase { return true }
++    return false
++  }
++
++  /// This Mac can take Android now.
++  var canInstall: Bool {
++    guard known, android == nil, !removing else { return false }
++    switch session.phase {
++    case .welcome: return true
++    case .partitions(_, let layout): return !layout.options.isEmpty
++    default: return false
++    }
++  }
++
++  /// Why Android can't be installed here, when it can't.
++  var obstacle: (text: String, link: (String, URL)?)? {
++    guard android == nil else { return nil }
++    switch session.phase {
++    case .unsupported(let failure):
++      if failure.isBlockedModel || failure.headline == PlainLanguage.blockedHeadline {
++        return ("This Mac is not supported yet. A newer version may support it.", nil)
++      }
++      let link = failure.actionURL.map { (failure.actionTitle ?? "Learn More…", $0) }
++      return (Self.text(failure), link)
++    case .partitions(_, let layout):
++      guard layout.options.isEmpty else { return nil }
++      let needed = Self.gb(DiskLayoutDisplay.shrinkOfferedFreeBytes)
++      return (
++        "Not enough free space. Free up space in macOS until more than \(needed) is free.", nil
++      )
++    default: return nil
++    }
++  }
++
++  var layout: DiskLayoutDisplay? {
++    if case .partitions(_, let layout) = session.phase { return layout }
++    return nil
++  }
++
++  var chosenPlace: DiskLayoutDisplay.Option? {
++    guard let layout else { return nil }
++    return layout.options.first { $0.id == place } ?? layout.preselectedOption
++      ?? layout.options.first
++  }
++
++  /// Unused space directly after macOS, such as a removal that was cut off leaves.
++  var returnable: UInt64? {
++    guard known, android == nil else { return nil }
++    return layout?.options.compactMap(\.adjacentFreeBytes).first { $0 >= 1_000_000_000 }
++  }
++
++  // MARK: Installing
++
++  func install() {
++    installing = true
++    if readsMac { StubPrefetchOrchestrator.shared.beginForHost() }
++    Task {
++      if let option = chosenPlace {
++        await session.install(into: option.target)
++      } else {
++        await session.continueToPlan()
++      }
++    }
++  }
++
++  var canCancel: Bool {
++    switch session.phase {
++    case .preparingPlan, .planPrepared, .planReview, .awaitingInstall: true
++    default: false
++    }
++  }
++
++  func cancelInstall() {
++    guard canCancel else { return }
++    session.dismissCredentials()
++    session.cancelPlanPreparation()
++    session.cancelPrefetchOnQuit()
++    installing = false
++    macDraft = nil
++    Task { await check() }
++  }
++
++  var plan: PlanDisplay? {
++    switch session.phase {
++    case .planPrepared(let plan, _), .planReview(let plan, _), .awaitingInstall(let plan, _, _):
++      plan
++    default: nil
++    }
++  }
++
++  /// The slider was let go: Aurora checks that size against the disk.
++  func chooseSize() {
++    guard let plan, let macDraft else { return }
++    let whole = plan.macOSBytes(for: 0)
++    let wanted = whole - min(whole, UInt64(max(0, macDraft)))
++    Task {
++      await session.replan(auroraBytes: min(max(wanted, plan.minimumBytes), plan.maximumBytes))
++      self.macDraft = nil
++    }
++  }
++
++  var canStart: Bool {
++    guard let plan, !session.isBusy, !session.isEditingSize, macDraft == nil else { return false }
++    return session.canStartWithCurrentPrefetch(for: plan)
++  }
++
++  /// Install…: the plan on screen is what the password then approves.
++  func approve() {
++    Task {
++      if session.planNeedsCheck { await session.checkDraftAllocation() }
++      guard canStart, !session.planNeedsCheck else { return }
++      session.setAcknowledged(true)
++      session.approve()
++      session.presentInstallCredentials()
++    }
++  }
++
++  /// The question for the password, when Aurora is waiting for it.
++  var credentials: CredentialSheetContext? {
++    guard let context = session.credentialSheet.context, !context.isVerifying else { return nil }
++    return context
++  }
++
++  func submit(_ password: String) {
++    guard let authorization = authorization(password) else { return }
++    Task { await session.submit(authorization) }
++  }
++
++  private func authorization(_ password: String) -> MachineOwnerAuthorization? {
++    let authorization = CredentialInput(username: NSUserName(), password: password).validated()
++    if authorization == nil { message = "This password can’t be used." }
++    return authorization
++  }
++
++  /// The phase changed: go on by itself where the window has no page for it.
++  func phaseChanged() {
++    AppUpdates.busy = busy
++    switch session.phase {
++    case .planPrepared: session.continueToPlanReview()
++    case .existingInstallRefused:
++      // Another system Aurora installed waits for its last step; it isn't ours.
++      if let name = session.recoveryAccount?.target?.volumeName,
++        name != InstalledAndroid.currentName
++      {
++        session.showExistingInstallOptions()
++      }
++      installing = false
++    case .installing: installing = true
++    case .awaitingRecovery:
++      Task { await refresh() }
++    case .done:
++      installing = false
++      Task { await refresh() }
++    case .failed: Task { await refresh() }
++    default: break
++    }
++  }
++
++  // MARK: The list
++
++  /// Checking the Mac and its disk before a size can be chosen.
++  var preparing: Bool {
++    switch session.phase {
++    case .preparingPlan, .inspecting: installing
++    default: false
++    }
++  }
++
++  var startupFiles: Step {
++    switch session.phase {
++    case .installing(let progress): return progress.stepIndex > 1 ? .done : .running(nil)
++    case .awaitingRecovery, .done: return .done
++    default: break
++    }
++    guard plan != nil else { return .waiting }
++    switch session.prefetchState {
++    case .downloading(let done, let total, _), .paused(let done, let total):
++      return .running(total > 0 ? Double(done) / Double(total) : nil)
++    case .verifying: return .running(1)
++    case .verified: return .done
++    case .failed: return .failed("The download stopped.")
++    case .waitingForNetwork: return .failed("No internet connection.")
++    case .awaitingMeteredConfirmation: return .failed("This connection may cost money.")
++    case .idle, .cancelled: return .waiting
++    }
++  }
++
++  func continueDownload() {
++    if session.canApproveMeteredPrefetch {
++      session.approveMeteredPrefetch()
++    } else {
++      session.retryPrefetch()
++    }
++  }
++
++  private var progress: InstallProgressDisplay? {
++    if case .installing(let progress) = session.phase { return progress }
++    return nil
++  }
++
++  var makingRoom: Step { step(progress?.stepLabels.firstIndex(of: PlainLanguage.installMakingRoomStep)) }
++
++  /// Everything after the disk is divided, as one line.
++  var writing: Step {
++    guard let progress else { return finished ? .done : .waiting }
++    guard let room = progress.stepLabels.firstIndex(of: PlainLanguage.installMakingRoomStep),
++      progress.stepIndex > room
++    else { return .waiting }
++    return .running(Self.percent(progress.statusDetail))
++  }
++
++  private var finished: Bool {
++    if case .awaitingRecovery = session.phase { return true }
++    return false
++  }
++
++  private func step(_ index: Int?) -> Step {
++    guard let progress, let index else { return finished ? .done : .waiting }
++    if progress.stepIndex > index { return .done }
++    return progress.stepIndex == index
++      ? .running(Self.percent(progress.statusDetail)) : .waiting
++  }
++
++  /// What is happening now, under the line that is running.
++  var detail: String? {
++    guard let progress else { return nil }
++    if let detail = progress.statusDetail {
++      return Self.ours(
++        detail.replacing(#/ ?\(\d+%\)/#, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "…. ")))
++    }
++    return progress.isMakingRoomOnDisk ? "macOS moves its files together" : nil
++  }
++
++  /// Aurora says when macOS may stop answering for a while.
++  var note: String? { progress.flatMap { $0.resizeNote(at: Date()) }.map(Self.ours) }
++
++  static func percent(_ text: String?) -> Double? {
++    guard let text, let match = text.firstMatch(of: #/\((\d+)%\)/#), let value = Double(match.1)
++    else { return nil }
++    return min(value, 100) / 100
++  }
++
++  // MARK: After a stop
++
++  var failure: FailureDisplay? {
++    if case .failed(let failure) = session.phase { return failure }
++    return nil
++  }
++
++  enum Remedy: Equatable { case resume, replan, startOver, check }
++
++  var remedies: [Remedy] {
++    guard let failure else { return [] }
++    var list = [Remedy]()
++    if session.canRetryRecoveryAuthorization && failure.retryRecoveryAvailable
++      || session.canStartHelperToResume
++    {
++      list.append(.resume)
++    }
++    if failure.replanAvailable { list.append(.replan) }
++    if session.canStartOver { list.append(.startOver) }
++    if list.isEmpty { list.append(.check) }
++    return list
++  }
++
++  func take(_ remedy: Remedy) {
++    switch remedy {
++    case .resume:
++      if session.canStartHelperToResume {
++        session.presentResumeHelperCredentials()
++      } else {
++        session.presentRecoveryRetryCredentials()
++      }
++    case .replan: Task { await session.replanAfterEngineRefusal() }
++    case .startOver:
++      Task {
++        installing = false
++        if session.canRemoveUnfinishedInstallation {
++          // What the attempt left on the disk is removed like a finished Android.
++          leftover = await session.removeUnfinishedInstallation()
++          await refresh()
++          if leftover != nil { askRemove = true }
++        } else if await session.startOver() {
++          await refresh()
++          await check()
++        }
++        if let text = session.startOverMessage { message = Self.ours(text) }
++      }
++    case .check:
++      installing = false
++      Task {
++        await refresh()
++        await check()
++      }
++    }
++  }
++
++  // MARK: Startup Options
++
++  /// Android is on the disk and waits for the owner in Startup Options.
++  var waitsForOwner: Bool {
++    if case .awaitingRecovery = session.phase { return true }
++    if session.recoveryAccount?.target?.volumeName == InstalledAndroid.currentName { return true }
++    // The first installer's own record of an unfinished step.
++    return android?.isEarlier == true && android?.ready == false
++  }
++
++  /// An Android that isn't ready and that nothing can finish.
++  var incomplete: Bool {
++    guard let android, !android.ready, !waitsForOwner, failure == nil, !installing else {
++      return false
++    }
++    return session.phase != .inspecting
++  }
++
++  /// Aurora checks the installation once more, then the Mac shuts down.
++  func shutDown(password: String? = nil) {
++    if android?.isEarlier == true {
++      NSAppleScript(source: "tell application \"loginwindow\" to «event aevtrsdn»")?
++        .executeAndReturnError(nil)
++      return
++    }
++    let owner = password.flatMap(authorization)
++    guard password == nil || owner != nil else { return }
++    shuttingDown = true
++    Task {
++      defer { shuttingDown = false }
++      do {
++        if try await !session.prepareRecoveryHandoffAndShutdown(choosingStartupDisk: owner) {
++          message = "Your Mac couldn’t shut down. Save your work, then choose Shut Down from the Apple menu."
++        }
++      } catch {
++        let reason = error.localizedDescription
++        if owner == nil, reason.contains(RecoveryStartupDiskRefusal.summary) {
++          askStartupDisk = true
++        } else {
++          message = "Don’t shut down yet.\n\n" + Self.ours(reason)
++        }
++      }
++    }
++  }
++
++  /// Restarts into Android once; the start after that is macOS again.
++  func restartToAndroid() {
++    guard let device = android?.device else { return }
++    restarting = true
++    Task {
++      defer { restarting = false }
++      do {
++        guard try await Task.detached(operation: { try Engine.startAndroidNext(device: device) }).value
++        else { return }
++        // macOS's normal restart: apps are asked to quit, unsaved work can stop it.
++        var error: NSDictionary?
++        NSAppleScript(source: "tell application \"loginwindow\" to «event aevtrest»")?
++          .executeAndReturnError(&error)
++        if error != nil {
++          message = "Android is ready. Choose Restart from the Apple menu to start it."
++        }
++      } catch { message = error.localizedDescription }
++    }
++  }
++
++  // MARK: Drivers
++
++  func updateDrivers() {
++    driverStep = .running(0)
++    driverDetail = "Starting"
++    Task {
++      do {
++        try await Task.detached { try Engine.startUpdate() }.value
++        watchDrivers()
++      } catch {
++        driverStep = .waiting
++        driverDetail = nil
++        if !error.localizedDescription.isEmpty { message = error.localizedDescription }
++      }
++    }
++  }
++
++  private func watchDrivers() {
++    driverStep = .running(0)
++    Task {
++      while true {
++        let status = await Task.detached { Engine.updateStatus() }.value
++        switch status {
++        case .running(let share, let what)?:
++          driverStep = .running(share)
++          driverDetail = what
++        case .done?, .failed?:
++          driverStep = .waiting
++          driverDetail = nil
++          if case .failed(let why) = status {
++            message = "Android was not updated.\n\n" + why
++          } else {
++            message = "Android is updated. The new drivers are used the next time it starts."
++          }
++          await refresh()
++          return
++        case nil: break
++        }
++        try? await Task.sleep(for: .milliseconds(500))
++      }
++    }
++  }
++
++  // MARK: Removing
++
++  /// Partitions a stopped installation left, when there is no whole Android to remove.
++  private var leftover: DiskLayoutDisplay.EraseTarget?
++
++  /// The Android on this disk as Aurora sees it.
++  private var row: DiskLayoutDisplay.Row? {
++    guard let uuid = android?.containerUUID else { return nil }
++    return layout?.rows.first {
++      $0.startupContainerUUID?.caseInsensitiveCompare(uuid) == .orderedSame
++    }
++  }
++
++  /// Sets Aurora's service up with the password, has it plan the removal, and
++  /// goes on only when the plan is exactly this Android.
++  func remove(_ password: String) {
++    guard readsMac, let owner = authorization(password) else { return }
++    removing = true
++    AppUpdates.busy = true
++    Task {
++      let result = await removal(owner)
++      removing = false
++      leftover = nil
++      AppUpdates.busy = false
++      message = result
++      await refresh()
++      await check()
++    }
++  }
++
++  func returnSpace(_ password: String) {
++    guard readsMac, let owner = authorization(password) else { return }
++    removing = true
++    AppUpdates.busy = true
++    Task {
++      message = await returning(owner)
++      removing = false
++      AppUpdates.busy = false
++      await refresh()
++      await check()
++    }
++  }
++
++  private func returning(_ owner: MachineOwnerAuthorization) async -> String {
++    do {
++      let status = await InstallerHelperSetup.probeDisplay()
++      try await InstallerHelperSetup.ensure(owner, reenablingSwitchedOff: status.canTurnBackOn)
++      let helper = try InstallerHelperSetup.submitter()
++      let found = try await helper.removal()
++      guard let space = found.ticket, space.kind == .freeSpace else { return Self.ours(found.message) }
++      let reply = try await helper.removal(
++        ticket: space, confirmation: space.confirmation, authorization: owner)
++      return reply.completed
++        ? "\(Self.gb(space.reclaimBytes)) returned to macOS."
++        : "The space was not returned.\n\n" + Self.ours(reply.message)
++    } catch { return Self.ours(PlainLanguage.removalHelperSetupMessage(for: error)) }
++  }
++
++  private func removal(_ owner: MachineOwnerAuthorization) async -> String {
++    let helper: AuthenticatedEngineXPCSubmitter
++    do {
++      let status = await InstallerHelperSetup.probeDisplay()
++      try await InstallerHelperSetup.ensure(owner, reenablingSwitchedOff: status.canTurnBackOn)
++      helper = try InstallerHelperSetup.submitter()
++    } catch { return Self.ours(PlainLanguage.removalHelperSetupMessage(for: error)) }
++
++    let container = android?.containerUUID
++    let target = leftover ?? row?.eraseTarget
++    let ticket: AuroraRemovalTicket
++    var erasing: String?
++    do {
++      // Best: the space goes back to macOS. With other systems on the disk it stays free.
++      let whole = try await helper.removal()
++      if let found = whole.ticket, found.kind == .installation, let container,
++        found.startupContainerUUID?.caseInsensitiveCompare(container) == .orderedSame
++      {
++        ticket = found
++      } else if let target {
++        let part = try await helper.removal(erasing: target.anchorUUID)
++        guard let found = part.ticket, found.erases(exactly: target.memberUUIDs) else {
++          return Self.ours(part.message)
++        }
++        ticket = found
++        erasing = target.anchorUUID
++      } else {
++        return Self.ours(whole.message)
++      }
++    } catch { return Self.ours(PlainLanguage.removalServiceNotResponding) }
++
++    do {
++      let reply = try await helper.removal(
++        ticket: ticket, confirmation: ticket.confirmation, authorization: owner, erasing: erasing)
++      guard reply.completed else { return "Removal did not finish.\n\n" + Self.ours(reply.message) }
++      // Erasing leaves the space free; the service then gives what is directly after macOS back
++      // to it and names it. If that fails the space stays free, and the window offers to return it.
++      if let space = reply.ticket, space.kind == .freeSpace { return Self.removed(space) }
++      return Self.removed(ticket)
++    } catch EngineXPCSubmissionError.notSubmitted {
++      return Self.ours(PlainLanguage.removalNotStarted)
++    } catch {
++      let outcome = RemovalConnectionLoss(
++        helperRetired: await RemovalOutcomeProbe.helperRetired(),
++        macOSContainerBytes: RemovalOutcomeProbe.macOSContainerBytes(),
++        macOSBytesAfter: ticket.macOSBytesAfter, reclaimBytes: ticket.reclaimBytes)
++      return outcome == .completed
++        ? Self.removed(ticket)
++        : "The connection to the removal service was lost. It may still be working. Keep the Mac on, wait a few minutes, then open this app again."
++    }
++  }
++
++  private static func removed(_ ticket: AuroraRemovalTicket) -> String {
++    ticket.kind == .eraseToFreeSpace
++      ? "Android is removed. \(gb(ticket.freedBytes ?? 0)) on the disk is free now."
++      : "Android is removed. \(gb(ticket.reclaimBytes)) returned to macOS."
++  }
++
++  // MARK: Words
++
++  static func gb(_ bytes: UInt64) -> String { "\(Int((Double(bytes) / 1e9).rounded())) GB" }
++
++  static func text(_ failure: FailureDisplay) -> String {
++    ours([failure.headline + ".", failure.plainDetail, failure.remedy].compactMap { $0 }
++      .filter { !$0.isEmpty }.joined(separator: " ").replacingOccurrences(of: "..", with: "."))
++  }
++
++  /// Aurora's sentences name Aurora; on this Mac the system is Android and the installer is us.
++  static func ours(_ text: String) -> String {
++    text.replacingOccurrences(of: "Aurora Installer", with: "Inquiline Native")
++      .replacingOccurrences(of: "Aurora", with: "Android")
++  }
++}
+diff --git a/macOS/Sources/InquilineNative/Pictures.swift b/macOS/Sources/InquilineNative/Pictures.swift
+new file mode 100644
+index 0000000..8c8562d
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Pictures.swift
+@@ -0,0 +1,109 @@
++#if DEBUG
++  import AppKit
++  import AuroraInstallerUXCore
++  import SwiftUI
++
++  /// `--pictures=DIRECTORY`: draws the window in each state from Aurora's
++  /// simulation, off screen, and quits. It reads and changes nothing on this Mac.
++  @MainActor
++  enum Pictures {
++    static func makeIfAsked() {
++      guard let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--pictures=") })
++      else { return }
++      let directory = URL(fileURLWithPath: String(argument.dropFirst("--pictures=".count)))
++      NSApplication.shared.setActivationPolicy(.prohibited)
++      Task {
++        await make(in: directory)
++        exit(0)
++      }
++      RunLoop.main.run()
++    }
++
++    private static func make(in directory: URL) async {
++      let updates = AppUpdates(checks: false)
++      func save(_ model: Model, _ name: String) async {
++        let view = NSHostingView(
++          rootView: ContentView(model: model, updates: updates).frame(width: 540))
++        let window = NSWindow(
++          contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered,
++          defer: false)
++        window.title = "Inquiline Native"
++        window.contentView = view
++        try? await Task.sleep(for: .milliseconds(400))
++        window.setContentSize(view.fittingSize)
++        view.layoutSubtreeIfNeeded()
++        if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
++          view.cacheDisplay(in: view.bounds, to: bitmap)
++          try? bitmap.representation(using: .png, properties: [:])?
++            .write(to: directory.appendingPathComponent(name + ".png"))
++        }
++        print(name, model.session.phase.name, Int(view.bounds.width), Int(view.bounds.height))
++      }
++      func simulated(
++        _ scenario: InstallerSimulationScenario, _ android: InstalledAndroid? = nil,
++        drivers: Bool = false, delay: Duration = .zero
++      ) -> Model {
++        Model(
++          environment: InstallerSimulationEnvironment(scenario: scenario, delay: delay),
++          readsMac: false, fixed: android, driversReady: drivers)
++      }
++      func until(_ limit: Int = 200, _ met: () -> Bool) async {
++        for _ in 0..<limit where !met() { try? await Task.sleep(for: .milliseconds(20)) }
++      }
++
++      for (scenario, name) in [
++        (InstallerSimulationScenario.success, "ready"), (.unsupported, "unsupported"),
++        (.partitions, "places"), (.partitionsFreeAfterMacOS, "unused"),
++        (.partitionsNoRoom, "no-room"),
++      ] {
++        let model = simulated(scenario)
++        await model.start()
++        await save(model, "1-" + name)
++      }
++
++      let model = simulated(.success, delay: .milliseconds(150))
++      await model.start()
++      model.install()
++      await save(model, "2-checking")
++      await until { model.phaseChanged(); return model.plan != nil && !model.session.isBusy }
++      await save(model, "3-share")
++      model.approve()
++      await until { model.credentials != nil }
++      print("password asked:", model.credentials != nil)
++      model.submit("simulation-only")
++      var seen = Set<Int>()
++      await until {
++        model.phaseChanged()
++        if case .installing(let progress) = model.session.phase { return progress.stepIndex == 2 }
++        return false
++      }
++      await save(model, "4-installing")
++      await until(1000) {
++        model.phaseChanged()
++        if case .installing(let progress) = model.session.phase { seen.insert(progress.stepIndex) }
++        return model.waitsForOwner || model.failure != nil
++      }
++      print("steps seen:", seen.sorted())
++      await save(model, "5-finish")
++
++      let stopping = simulated(.recoveryRetry)
++      await stopping.start()
++      stopping.install()
++      await until { stopping.phaseChanged(); return stopping.plan != nil && !stopping.session.isBusy }
++      stopping.approve()
++      await until { stopping.credentials != nil }
++      stopping.submit("simulation-only")
++      await until(1000) { stopping.phaseChanged(); return stopping.failure != nil }
++      await save(stopping, "6-stopped")
++
++      let ready = InstalledAndroid(
++        name: InstalledAndroid.currentName, device: "disk9s9", containerUUID: nil, ready: true)
++      await save(simulated(.success, ready), "7-installed")
++      await save(simulated(.success, ready, drivers: true), "8-update")
++    }
++  }
++
++  extension InstallerSessionPhase {
++    fileprivate var name: String { String(String(describing: self).prefix { $0 != "(" }) }
++  }
++#endif
+diff --git a/macOS/Sources/InquilineNative/Updates.swift b/macOS/Sources/InquilineNative/Updates.swift
+new file mode 100644
+index 0000000..10d7706
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/Updates.swift
+@@ -0,0 +1,75 @@
++import Foundation
++import Sparkle
++
++// Updates come in two parts. Sparkle replaces the app itself. The app carries the Mac drivers for
++// Android; when they are newer than the ones in the installed Android, the engine
++// writes them ("inqnative update"): no download, no Recovery, Android's apps and data stay.
++
++struct Kit: Equatable {
++    let id: String, build: Int
++    /// The Android version (its checksum) these drivers were made for.
++    let android: String?
++
++    init?(_ j: Any?) {
++        guard let j = j as? [String: Any], let id = j["id"] as? String, let b = j["build"] as? NSNumber else { return nil }
++        self.id = id; build = b.intValue; android = j["android"] as? String
++    }
++
++    private static func json(_ url: URL) -> [String: Any]? {
++        (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
++    }
++
++    /// The drivers inside this app.
++    static let bundled = Kit(json(Bundle.main.resourceURL!.appendingPathComponent("kit-version.json")))
++
++    /// Whether this app has newer drivers than the installed Android. An Android without a record was
++    /// installed before updates existed. A record from a newer app (an old copy was opened) or for
++    /// another Android version is left alone.
++    static var updateReady: Bool {
++        guard let mine = bundled else { return false }
++        guard let r = json(URL(fileURLWithPath: "/Library/Application Support/Inquiline Native/installed.json")) else { return true }
++        guard let theirs = Kit(r["kit"]) else { return true }
++        if let a = r["android"] as? String, let b = mine.android, a != b { return false }
++        return theirs.id != mine.id && mine.build >= theirs.build
++    }
++}
++
++/// Sparkle: checks once a day and on "Check"; its own windows show what is new and install it.
++@MainActor
++final class AppUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
++    @Published var available: String?
++    private var controller: SPUStandardUpdaterController!
++
++    /// - Parameter checks: false for pictures of the window, which must not go online.
++    init(checks: Bool = true) {
++        super.init()
++        controller = SPUStandardUpdaterController(startingUpdater: checks, updaterDelegate: self, userDriverDelegate: nil)
++    }
++
++    /// Set while Aurora's service installs or removes Android for this window.
++    nonisolated(unsafe) static var busy = false
++    nonisolated private static func changesDisk() -> Bool { busy || Engine.isRunning }
++
++    func check() { controller.checkForUpdates(nil) }
++
++    nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
++        let v = item.displayVersionString
++        Task { @MainActor in self.available = v }
++    }
++
++    nonisolated func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
++        Task { @MainActor in self.available = nil }
++    }
++
++    /// The engine runs from inside the app: never replace the app while it changes the disk.
++    nonisolated func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
++                             untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
++        guard Self.changesDisk() else { return false }
++        nonisolated(unsafe) let install = installHandler
++        Task { @MainActor in
++            while await Task.detached(operation: { Self.changesDisk() }).value { try? await Task.sleep(for: .seconds(1)) }
++            install()
++        }
++        return true
++    }
++}
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AndroidSystemInstallationTests.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AndroidSystemInstallationTests.swift
+new file mode 100644
+index 0000000..1855c12
+--- /dev/null
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AndroidSystemInstallationTests.swift
+@@ -0,0 +1,56 @@
++#if os(macOS)
++  import Foundation
++  import XCTest
++  @testable import AuroraAppleInstallerTrustCore
++
++  final class AndroidSystemInstallationTests: XCTestCase {
++    typealias Step = AndroidSystemInstallation
++
++    func testTheEngineComesOutOfThePayload() throws {
++      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++      defer { try? FileManager.default.removeItem(at: folder) }
++      let source = folder.appendingPathComponent("source/core")
++      let member = folder.appendingPathComponent(Step.engineMember)
++      let target = folder.appendingPathComponent("target")
++      for directory in [source, member.deletingLastPathComponent(), target] {
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++      }
++      try Data("run".utf8).write(to: source.appendingPathComponent("run.py"))
++      let payload = folder.appendingPathComponent("payload.zip")
++      try Step.tool(
++        "/usr/bin/tar",
++        ["-cJf", member.path, "-C", source.deletingLastPathComponent().path, "core"], action: "Test")
++      try Step.tool(
++        "/bin/sh", ["-c", "cd \"$0\" && zip -qr payload.zip android", folder.path], action: "Test")
++      let engine = try Step(payload: payload).unpack(into: target)
++      XCTAssertEqual(
++        try Data(contentsOf: engine.appendingPathComponent("core/run.py")), Data("run".utf8))
++      XCTAssertThrowsError(try Step(payload: member).unpack(into: folder))
++    }
++
++    func testEngineEventsBecomePlainStatus() {
++      let lines: [(String, String?)] = [
++        (#"{"event": "step", "name": "download"}"#, "Downloading Android from Google…"),
++        (
++          #"{"event": "progress", "step": "download", "done": 42, "total": 100}"#,
++          "Downloading Android from Google (42%)…"
++        ),
++        (#"{"event": "progress", "step": "download", "done": 42, "total": 0}"#, nil),
++        (#"{"event": "step", "name": "vendor"}"#, "Adding this Mac’s drivers…"),
++        (#"{"event": "retry", "what": "download"}"#, nil), ("not json", nil),
++      ]
++      for (line, expected) in lines { XCTAssertEqual(Step.status(line), expected, line) }
++    }
++
++    func testAFailedToolIsReportedWithItsLastWords() throws {
++      XCTAssertNoThrow(try Step.tool("/usr/bin/true", [], action: "Test"))
++      XCTAssertThrowsError(
++        try Step.tool("/bin/sh", ["-c", "echo no space >&2; exit 3"], action: "Test")
++      ) { error in
++        let failure = error as? NativeToolFailure
++        XCTAssertEqual(failure?.status, 3)
++        XCTAssertEqual(failure?.detail, "no space")
++      }
++    }
++  }
++#endif
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AuroraRemovalFixtures.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AuroraRemovalFixtures.swift
+index 54568f8..e6024f9 100644
+--- a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AuroraRemovalFixtures.swift
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/AuroraRemovalFixtures.swift
+@@ -302,6 +302,8 @@
+     var startupWrites = [(nextOnly: Bool, afterDeletion: Bool)]()
+     var startupPasswords = [Data]()
+     var operations = [String]()
++    /// Partitions macOS deletes by itself together with another.
++    var erasedAlong = [String: String]()
+     var evidenceReads = 0
+     var limitOverride: UInt64?
+     /// What the Mac starts up from, as a store UUID; nil when unknown.
+@@ -381,7 +383,9 @@
+         throw RemovalFailure(message: "diskutil reported a failure after erasing")
+       }
+       try record("erase:\(partition.uuid)")
+-      state.partitions.removeAll { $0.uuid == partition.uuid }
++      state.partitions.removeAll {
++        $0.uuid == partition.uuid || $0.uuid == erasedAlong[partition.uuid]
++      }
+     }
+     func growContainer(_ macOS: RemovalPartition, disk: String) throws {
+       try record("grow:\(macOS.uuid)")
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/BuiltPackageTests.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/BuiltPackageTests.swift
+new file mode 100644
+index 0000000..9c0b911
+--- /dev/null
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/BuiltPackageTests.swift
+@@ -0,0 +1,73 @@
++#if os(macOS)
++  import AuroraFirmware
++  import XCTest
++  @testable import AuroraAppleInstallerTrustCore
++
++  /// Checks a finished offline app the way it reads itself: `BUILT_APP` is its
++  /// path. Its catalog must be signed by its own key, admit every supported
++  /// Mac, and give each of them files that match, without any download.
++  final class BuiltPackageTests: XCTestCase {
++    private struct NoDownloads: ArtifactDownloading {
++      func download(from sourceURL: URL) async throws -> URL { throw URLError(.badURL) }
++    }
++
++    func testEverySupportedMacGetsItsFilesFromTheApp() async throws {
++      guard let path = ProcessInfo.processInfo.environment["BUILT_APP"] else {
++        throw XCTSkip("BUILT_APP is not set")
++      }
++      let resources = URL(fileURLWithPath: path).appendingPathComponent("Contents/Resources")
++      let profiles = resources.appendingPathComponent("Release/Profiles")
++      for profile in try FileManager.default.contentsOfDirectory(atPath: profiles.path) {
++        let configuration = try InstallerReleaseConfigurationLocator().load(
++          from: profiles.appendingPathComponent(profile))
++        let coordinator = InstallerReleaseAssetCoordinator(
++          catalogFetcher: InstallerReleaseCatalogFetcher(downloader: NoReleases()),
++          assetPreparer: InstallerAssetPreparer(
++            stager: VerifiedArtifactStager(
++              downloader: NoDownloads(),
++              bundledArtifactDirectory: resources.appendingPathComponent("Artifacts"),
++              requiresBundledArtifacts: true)))
++        let macs = try await coordinator.supportedDeviceIdentifiers(
++          configuration: configuration, channel: configuration.defaultChannel,
++          validationTime: Date(), previouslyAcceptedCatalog: nil)
++        XCTAssertGreaterThan(macs.count, 60)
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++          "built-package-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++        for mac in macs {
++          // The large file is the same for all: staged once, matched for the rest.
++          let release = try await coordinator.prepareRelease(
++            InstallerReleasePreparationRequest(
++              host: host(mac), configuration: configuration, channel: configuration.defaultChannel,
++              validationTime: Date(), stagingDirectory: directory), includePayload: mac == macs[0])
++          XCTAssertEqual(release.assets.installer.deviceIdentifier, mac)
++        }
++        // The helper's own check of the package before it touches the disk.
++        let files = try FileManager.default.contentsOfDirectory(
++          at: resources.appendingPathComponent("Artifacts"), includingPropertiesForKeys: nil)
++        let metadata = try Data(contentsOf: XCTUnwrap(files.first { $0.pathExtension == "json" }))
++        let payload = try XCTUnwrap(files.first { $0.pathExtension == "zip" })
++        try await NativePayloadPreflight.validate(
++          metadata: metadata, payloadName: payload.lastPathComponent,
++          archive: IPSWArchive.open(NativePayloadRangeReader(payload, owner: getuid())))
++        print("\(profile): \(macs.count) Macs")
++      }
++    }
++
++    private struct NoReleases: ReleaseDocumentDownloading {
++      func download(from url: URL, maximumBytes: Int, role: String) async throws -> Data {
++        throw URLError(.badURL)
++      }
++    }
++
++    private func host(_ device: String) -> AppleSiliconHostInspection {
++      AppleSiliconHostInspection(
++        identity: AppleMacIdentity(model: "Mac", chip: "Apple", deviceIdentifier: device),
++        eligibility: .requiresSignedCatalog, macOSVersion: "Version 27.2", powerSource: .ac,
++        fileVaultEnabled: true,
++        storage: APFSStorageInspection(
++          containerIdentifier: "disk3", physicalStoreIdentifier: "disk0s2", isInternal: true,
++          containerSizeBytes: 1_000, containerFreeBytes: 500, minimumPreferredSizeBytes: 600))
++    }
++  }
++#endif
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/DistributionRegistryTests.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/DistributionRegistryTests.swift
+index da43979..4543d25 100644
+--- a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/DistributionRegistryTests.swift
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/DistributionRegistryTests.swift
+@@ -24,6 +24,9 @@
+     private static let omarchyAvailability: DistributionDescriptor.Availability =
+       ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0" ? .everyone : .hidden
+ 
++    private static let androidAvailability: DistributionDescriptor.Availability =
++      ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "inquiline" ? .everyone : .hidden
++
+     private static let expected = [
+       Expected(
+         id: "fedora", title: "Aurora Fedora Remix", shortTitle: "Fedora Remix",
+@@ -72,6 +75,15 @@
+           + "not provided or endorsed by the Arch Linux or Arch Linux ARM projects.",
+         legacyTitles: ["Omarchy"], layouts: ["alarm-btrfs-v1": "btrfs"],
+         availability: omarchyAvailability),
++      Expected(
++        id: "android", title: "Inquiline Native", shortTitle: "Android",
++        desktops: ["desktop"], defaultDesktop: "desktop",
++        notice:
++          "Inquiline Native installs Google's own Android files, downloaded from Google during "
++          + "installation, and is not provided or endorsed by Google or Apple. Android is a "
++          + "trademark of Google LLC.",
++        legacyTitles: [], layouts: ["android-v1": "android"],
++        availability: androidAvailability),
+     ]
+ 
+     func testEveryDescriptorKeepsTheValuesTheSwitchesHeld() {
+@@ -90,7 +102,8 @@
+           expected.layouts, id)
+         XCTAssertEqual(descriptor.availability, expected.availability, id)
+         XCTAssertEqual(descriptor.profileIDs, expected.desktops.map { id + "-" + $0 }, id)
+-        XCTAssertTrue(descriptor.supportsDesktop, id)
++        XCTAssertEqual(descriptor.supportsDesktop, id != "android", id)
++        XCTAssertEqual(descriptor.capabilities.contains(.fetchesSystem), id == "android", id)
+         XCTAssertEqual(descriptor.capabilities.contains(.requiresPortableGRUB), id == "nixos", id)
+         // The id type's lookups give the same values.
+         XCTAssertEqual(descriptor.distribution.title, expected.title)
+@@ -102,18 +115,19 @@
+ 
+     func testDesktopsKeepTheirTitlesBlurbsAndPreviews() {
+       let desktops = DistributionRegistry.desktops
+-      XCTAssertEqual(desktops.map(\.desktop.rawValue), ["kde", "gnome", "minimal", "hyprland"])
+-      XCTAssertEqual(desktops.map(\.title), ["KDE Plasma", "GNOME", "Minimal (shell)", "Hyprland"])
++      XCTAssertEqual(desktops.map(\.desktop.rawValue), ["kde", "gnome", "minimal", "hyprland", "desktop"])
++      XCTAssertEqual(
++        desktops.map(\.title), ["KDE Plasma", "GNOME", "Minimal (shell)", "Hyprland", "Desktop"])
+       XCTAssertEqual(
+         desktops.map { Array($0.blurb.utf8) },
+         [
+           "Familiar and customizable", "Clean and focused", "Lightweight shell",
+-          "Omarchy\u{2019}s tiling desktop",
++          "Omarchy\u{2019}s tiling desktop", "Windows and a taskbar",
+         ].map { Array($0.utf8) })
+       XCTAssertEqual(
+-        desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, "Omarchy-Desktop"])
+-      XCTAssertEqual(desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling])
+-      XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland])
++        desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, "Omarchy-Desktop", nil])
++      XCTAssertEqual(desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling, .windows])
++      XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland, .desktop])
+       for desktop in desktops {
+         XCTAssertEqual(desktop.desktop.title, desktop.title)
+       }
+@@ -128,11 +142,12 @@
+     func testPersistedIdsAndProfileIdsAreUnchanged() throws {
+       XCTAssertEqual(
+         AuroraDistribution.allCases.map(\.rawValue),
+-        ["fedora", "arch", "nixos", "debian", "ubuntu", "omarchy"])
++        ["fedora", "arch", "nixos", "debian", "ubuntu", "omarchy", "android"])
+       let optedIn = Self.omarchyAvailability == .everyone
+       XCTAssertEqual(
+         AuroraDistribution.installable,
+-        [.fedora, .arch, .nixos, .debian, .ubuntu] + (optedIn ? [.omarchy] : []))
++        [.fedora, .arch, .nixos, .debian, .ubuntu] + (optedIn ? [.omarchy] : [])
++          + (Self.androidAvailability == .everyone ? [.android] : []))
+       let encoder = JSONEncoder()
+       encoder.outputFormatting = .sortedKeys
+       let selection = AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)
+@@ -168,6 +183,7 @@
+         [
+           "Aurora Fedora Remix", "Aurora Arch Linux ARM", "Aurora NixOS",
+           "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
++          "Inquiline Native",
+         ])
+       for entry in DistributionRegistry.all {
+         // A payload that names the entry by its full name gets the startup name.
+@@ -190,6 +206,7 @@
+         "Fedora Aurora Remix", "Aurora ALARM", "Omarchy",
+         // Startup volume names.
+         "Aurora Arch Linux ARM", "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
++        "Inquiline Native",
+       ]
+       XCTAssertEqual(NativeKnownInstallations.recognizedTitles, titles)
+       // InstallConfESPLocator adds "EFI - OMARC" itself; "Omarchy" maps to it.
+@@ -209,14 +226,16 @@
+         "fedora-btrfs-v1": ("fedora", "btrfs"), "alarm-ext4-v1": ("arch", "ext4"),
+         "alarm-btrfs-v1": ("arch", "btrfs"), "nixos-ext4-v1": ("nixos", "ext4"),
+         "nixos-btrfs-v1": ("nixos", "btrfs"), "debian-btrfs-v1": ("debian", "btrfs"),
+-        "ubuntu-btrfs-v1": ("ubuntu", "btrfs"),
++        "ubuntu-btrfs-v1": ("ubuntu", "btrfs"), "android-v1": ("android", "android"),
+       ]
+       let kinds = Set(DistributionRegistry.all.flatMap { $0.payloadLayouts.map(\.kind) })
+       XCTAssertEqual(kinds, Set(table.keys))
+       for (kind, contract) in table {
+         let derived = DistributionRegistry.payloadLayout(kind)
+         XCTAssertEqual(derived?.filesystem, contract.1, kind)
+-        let desktops = contract.0 == "ubuntu" ? ["gnome", "minimal"] : ["kde", "gnome", "minimal"]
++        let desktops =
++          contract.0 == "android"
++          ? ["desktop"] : contract.0 == "ubuntu" ? ["gnome", "minimal"] : ["kde", "gnome", "minimal"]
+         XCTAssertEqual(
+           derived?.profileIDs,
+           Set(
+@@ -242,7 +261,7 @@
+         Dictionary(uniqueKeysWithValues: DistributionRegistry.all.map { ($0.id, $0.logo) }),
+         [
+           "fedora": "fedora", "arch": "arch", "nixos": "nixos", "omarchy": "omarchy",
+-          "debian": "debian", "ubuntu": "ubuntu",
++          "debian": "debian", "ubuntu": "ubuntu", "android": nil,
+         ])
+     }
+ 
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/EarlierAndroidRemovalTests.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/EarlierAndroidRemovalTests.swift
+new file mode 100644
+index 0000000..257ae94
+--- /dev/null
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/EarlierAndroidRemovalTests.swift
+@@ -0,0 +1,216 @@
++#if os(macOS)
++  import XCTest
++  @testable import AuroraAppleInstallerTrustCore
++
++  /// Inquiline Native 0.1 and 0.2 made a startup volume, an EFI partition and
++  /// one Android partition with a type of its own, which the first start
++  /// divided into Android's twenty. Nothing on the disk says
++  /// which installer made them, so they are erased as one row, and the space
++  /// then goes back to macOS.
++  final class EarlierAndroidRemovalTests: XCTestCase {
++    typealias F = RemovalFixtures
++    static let type = "B6FA30DA-92D2-4A9A-96F1-871EC6486200"
++    static let install = F.Install(
++      name: "InquilineOS", stub: F.id(1), esp: F.id(2), linux: [F.id(3)], group: F.id(4))
++
++    static let started: [F.Row] = [
++      "0", "88434509-D9D1-487D-B82C-15EF964CBD4B", "0", "0", "FE3A2A5D-4F32-41A7-B725-ACCC3285A309",
++    ].enumerated().map { .part(F.id(20 + $0), $1 == "0" ? "Linux Filesystem" : $1, 4 << 20) }
++      + (0..<15).map { .part(F.id(30 + $0), "Linux Filesystem", 2 << 30) }
++
++    private func read(started: Bool = false, _ after: [F.Row] = [], _ more: [F.Install] = []) throws -> RemovalSnapshot {
++      let model = F.snapshot(
++        macOSSize: 200 << 30,
++        [
++          .part(F.id(1), "Apple_APFS", 2_684_354_560),
++          .part(F.id(2), "EFI", 524_288_000, name: "INQUILINE"),
++        ] + (started ? Self.started : [.part(F.id(3), Self.type, 60 << 30)])
++          + [.part(F.id(50), "Apple_Boot", 134_217_728), .free(134_676_480)] + after, installs: [Self.install] + more)
++      return try FakeDiskutil(model).makeOperator().snapshot()
++    }
++
++    private static func collected(_ snapshot: RemovalSnapshot) -> NativeCollectedDisk {
++      let boot = [F.id(1): F.id(2), F.id(11): F.id(12)]
++      return NativeCollectedDisk(
++        snapshot: snapshot,
++        containers: snapshot.containers.filter { $0.uuid != snapshot.macOSContainerUUID }.map {
++          store in
++          NativeContainerFacts(
++            storeUUID: store.storeUUID,
++            capacity: snapshot.partitions.first { $0.uuid == store.storeUUID }!.size, free: 0, preferredMinimum: 0,
++            systems: [
++              NativeSystemVolumeFacts(
++                group: store.volumes.first { $0.group != nil }!.group!,
++                label: store.volumes.first { $0.roles == ["System"] }!.name, stub: true,
++                version: "13.5", bootPartitions: [boot[store.storeUUID]!])
++            ])
++        })
++    }
++
++    func testItIsErasedAsOneAndItsSpaceGoesBackToMacOS() throws {
++      try erase(started: false, partitions: 4)
++    }
++
++    func testAStartedOneIsErasedWithAllItsPartitions() throws {
++      try erase(started: true, partitions: 23)
++    }
++
++    private func erase(started: Bool, partitions: Int) throws {
++      try XCTSkipUnless(InstalledSystem.word == "Android")
++      let disk = FakeRemovalDisk(try read(started: started), install: nil)
++      // As on a real Mac: macOS deletes its Apple_Boot with the partition before it.
++      disk.erasedAlong = [F.id(started ? 44 : 3): F.id(50)]
++      let end = try XCTUnwrap(disk.state.partitions.last).offset
++      let row = try XCTUnwrap(
++        NativeDiskLayout(Self.collected(disk.state)).regions.first { $0.uuid == F.id(1) })
++      XCTAssertEqual(row.memberUUIDs.count, partitions)
++      XCTAssertNil(row.eraseRefusal)
++      // Without the installer's record, Aurora's whole removal refuses.
++      XCTAssertThrowsError(try AuroraRemovalPlan(disks: disk))
++      let collect: @Sendable () throws -> NativeCollectedDisk = { Self.collected(disk.state) }
++      let plan = try AuroraRemovalPlan(erasing: F.id(1), disks: disk, collect: collect)
++      XCTAssertTrue(plan.ticket(id: UUID()).erases(exactly: row.memberUUIDs))
++      try AuroraRemovalExecutor(disks: disk, collect: collect).execute(plan) { _ in }
++      let space = try AuroraRemovalPlan(disks: disk)
++      XCTAssertEqual(space.kind, .freeSpace)
++      try AuroraRemovalExecutor(disks: disk).execute(space) { _ in }
++      XCTAssertEqual(
++        disk.state.partitions.map(\.type), ["Apple_APFS_ISC", "Apple_APFS", "Apple_APFS_Recovery"])
++      XCTAssertEqual(disk.state.partitions[1].end, end)
++    }
++
++    /// 3.18 on a real Mac: everything was erased, but the record said it had
++    /// stopped in the middle, which blocked every later change.
++    func testARecordOfAnEraseThatWasCutOffIsSettledFromTheDisk() async throws {
++      try XCTSkipUnless(InstalledSystem.word == "Android")
++      for (left, foreign) in [(0, false), (5, false), (0, true)] {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent("erase-\(UUID())")
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let disk = FakeRemovalDisk(try read(started: true), install: nil)
++        let collect: @Sendable () throws -> NativeCollectedDisk = { Self.collected(disk.state) }
++        let plan = try AuroraRemovalPlan(erasing: F.id(1), disks: disk, collect: collect)
++        struct Record: Encodable { let plan: AuroraRemovalPlan, phase: String }
++        let entry = root.appendingPathComponent("removal-\(UUID()).json")
++        try JSONEncoder().encode(Record(plan: plan, phase: "removing-\(F.id(44))")).write(to: entry)
++        let erased = Set(plan.members.dropLast(left).map(\.uuid))
++        disk.state.partitions.removeAll { erased.contains($0.uuid) || foreign && $0.uuid == F.recovery }
++        disk.state.containers.removeAll { erased.contains($0.storeUUID) }
++        let service = ClosedEngineHelperServer(
++          workingDirectory: root, executor: NoExecutor(), credentialValidator: NoCheck(),
++          removalDisks: disk, removalCollect: collect, removalAdminValidator: { _ in })
++        if foreign {
++          do {
++            _ = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
++            XCTFail("another change on the disk was ignored")
++          } catch { XCTAssertTrue(error.localizedDescription.contains("earlier removal")) }
++        } else if left == 0 {
++          let next = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
++          XCTAssertEqual(next.ticket?.kind, .freeSpace)
++          XCTAssertTrue(try String(contentsOf: entry, encoding: .utf8).contains(#""complete""#))
++        } else {
++          let anchor = plan.members[plan.members.count - left].uuid
++          let next = try await service.removal(
++            ticketID: nil, confirmation: "", authorization: nil, erasing: anchor)
++          XCTAssertEqual(next.ticket?.kind, .eraseToFreeSpace)
++          XCTAssertTrue(try String(contentsOf: entry, encoding: .utf8).contains(#""stopped""#))
++        }
++      }
++    }
++
++    /// The service retires after a completed operation, so the space has to go
++    /// back in the same one.
++    func testTheServiceGivesTheErasedSpaceBackItself() async throws {
++      try XCTSkipUnless(InstalledSystem.word == "Android")
++      let root = FileManager.default.temporaryDirectory.appendingPathComponent("return-\(UUID())")
++      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++      defer { try? FileManager.default.removeItem(at: root) }
++      let disk = FakeRemovalDisk(try read(started: true), install: nil)
++      disk.erasedAlong = [F.id(44): F.id(50)]
++      let before = try XCTUnwrap(disk.state.partitions.first { $0.uuid == disk.state.macOSContainerUUID } ?? disk.state.partitions.dropFirst().first).size
++      let service = ClosedEngineHelperServer(
++        workingDirectory: root, executor: NoExecutor(), credentialValidator: NoCheck(),
++        removalDisks: disk, removalCollect: { Self.collected(disk.state) }, removalAdminValidator: { _ in })
++      let owner = try MachineOwnerAuthorization(username: "owner", password: Data("x".utf8))
++      let nothing = await service.returnErasedSpace(owner)
++      XCTAssertNil(nothing, "Android is still there")
++      let first = try await service.removal(
++        ticketID: nil, confirmation: "", authorization: nil, erasing: F.id(1))
++      let ticket = try XCTUnwrap(first.ticket)
++      let erased = try await service.removal(
++        ticketID: ticket.id, confirmation: ticket.confirmation, authorization: owner, erasing: F.id(1))
++      XCTAssertTrue(erased.completed, erased.message)
++      let returned = await service.returnErasedSpace(owner)
++      XCTAssertEqual(returned?.ticket?.kind, .freeSpace)
++      XCTAssertEqual(returned?.completed, true)
++      let after = try XCTUnwrap(disk.state.partitions.dropFirst().first).size
++      XCTAssertGreaterThan(after, before + (59 << 30) / 2)
++      let again = await service.returnErasedSpace(owner)
++      XCTAssertNil(again)
++    }
++
++    private struct NoExecutor: ImportedEngineHandoffExecuting {
++      func execute(
++        _ package: ImportedEngineHandoffPackage, authorization: MachineOwnerAuthorization,
++        operation: EngineHandoffOperation
++      ) async throws -> Data { throw RemovalFailure(message: "unexpected install") }
++    }
++
++    private struct NoCheck: MachineOwnerCredentialValidating {
++      func validate(_ authorization: MachineOwnerAuthorization) throws {}
++    }
++
++    func testItsRecordsOnTheMacGoWithItAndNothingElse() throws {
++      try XCTSkipUnless(InstalledSystem.word == "Android")
++      let files = FileManager.default
++      let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++      defer { try? files.removeItem(at: root) }
++      let ours = [
++        "private/var/db/inqnative.state.json", "private/var/db/inqnative.state.vendorfw/firmware.tar",
++        "private/var/tmp/inquiline-install.jsonl", "private/var/tmp/inquiline-update.log",
++        "Library/Application Support/Inquiline Native/installed.json",
++      ]
++      let others = ["private/var/db/other.json", "Library/Application Support/Other/installed.json"]
++      func make(_ path: String) throws {
++        let file = root.appendingPathComponent(path)
++        try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
++        try Data("x".utf8).write(to: file)
++      }
++      try (ours + others).forEach(make)
++      InstalledSystem.forgetRecords(root: root)
++      for path in ours { XCTAssertFalse(files.fileExists(atPath: root.appendingPathComponent(path).path), path) }
++      XCTAssertFalse(files.fileExists(atPath: root.appendingPathComponent("private/var/db/inqnative.state.vendorfw").path))
++      XCTAssertFalse(files.fileExists(atPath: root.appendingPathComponent("Library/Application Support/Inquiline Native").path))
++      for path in others { XCTAssertTrue(files.fileExists(atPath: root.appendingPathComponent(path).path), path) }
++      // Another file in our folder keeps the folder.
++      let kept = "Library/Application Support/Inquiline Native/kept"
++      try make(kept)
++      InstalledSystem.forgetRecords(root: root)
++      XCTAssertTrue(files.fileExists(atPath: root.appendingPathComponent(kept).path))
++    }
++
++    func testAnotherSystemAfterItStays() throws {
++      try XCTSkipUnless(InstalledSystem.word == "Android")
++      let other = F.Install(
++        name: "Fedora", stub: F.id(11), esp: F.id(12), linux: [F.id(13)], group: F.id(14))
++      let disk = FakeRemovalDisk(
++        try read(
++          [
++            .part(F.id(11), "Apple_APFS", 2_499_805_184), .part(F.id(12), "EFI", 524_288_000),
++            .part(F.id(13), "Linux Filesystem", 40 << 30),
++          ], [other]), install: nil)
++      let collect: @Sendable () throws -> NativeCollectedDisk = { Self.collected(disk.state) }
++      let plan = try AuroraRemovalPlan(erasing: F.id(1), disks: disk, collect: collect)
++      XCTAssertEqual(Set(plan.members.map(\.uuid)), [F.id(1), F.id(2), F.id(3), F.id(50)])
++      try AuroraRemovalExecutor(disks: disk, collect: collect).execute(plan) { _ in }
++      XCTAssertEqual(
++        disk.state.partitions.map(\.uuid),
++        [F.isc, F.mac, F.id(11), F.id(12), F.id(13), F.recovery])
++    }
++
++    func testAuroraKeepsOtherTypesAsTheyAre() {
++      XCTAssertEqual(InstalledSystem.partitionType("Microsoft Basic Data"), "Microsoft Basic Data")
++      XCTAssertEqual(InstalledSystem.partitionType("EFI"), "EFI")
++    }
++  }
++#endif
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/InstallationSelectionTests.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/InstallationSelectionTests.swift
+index f18cc0e..5fe540e 100644
+--- a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/InstallationSelectionTests.swift
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/InstallationSelectionTests.swift
+@@ -25,7 +25,7 @@ final class InstallationSelectionTests: XCTestCase {
+ 
+   func testEveryDistributionListsKDEThenGNOMEThenMinimal() {
+     for distribution in AuroraDistribution.allCases
+-    where distribution != .omarchy && distribution != .ubuntu {
++    where ![.omarchy, .ubuntu, .android].contains(distribution) {
+       XCTAssertEqual(
+         distribution.availableDesktops, [.kde, .gnome, .minimal], distribution.rawValue)
+       XCTAssertTrue(distribution.availableDesktops.contains(distribution.defaultDesktop))
+diff --git a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/PartitionEraseTests.swift b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/PartitionEraseTests.swift
+index 9a4be10..8bda4a1 100644
+--- a/macOS/Tests/AuroraAppleInstallerTrustCoreTests/PartitionEraseTests.swift
++++ b/macOS/Tests/AuroraAppleInstallerTrustCoreTests/PartitionEraseTests.swift
+@@ -594,6 +594,7 @@
+     }
+ 
+     func testAFailedDeletionThatLeftTheDiskUnexpectedStaysForReview() async throws {
++      try XCTSkipIf(InstalledSystem.word == "Android", "EarlierAndroidRemovalTests: its record is settled")
+       let fixture = try Fixture.twoInstallations()
+       fixture.disk.removesThenFails = Fixture.auroraMembers[1]
+       let root = try temporaryDirectory()
+diff --git a/macOS/Tests/AuroraFirmwareTests/TestRangeStoreTests.swift b/macOS/Tests/AuroraFirmwareTests/TestRangeStoreTests.swift
+new file mode 100644
+index 0000000..eeb7769
+--- /dev/null
++++ b/macOS/Tests/AuroraFirmwareTests/TestRangeStoreTests.swift
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: MIT
++#if INQUILINE_TEST_KEEP
++  import Foundation
++  import XCTest
++
++  @testable import AuroraFirmware
++
++  final class TestRangeStoreTests: XCTestCase {
++    func testASecondReadComesFromTheFolderAndADamagedOneDoesNot() async throws {
++      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++      let calls = Calls()
++      let body = Data("hello".utf8)
++      let live = HTTPExchange(
++        perform: { request, validate, receive in
++          await calls.add()
++          try validate(
++            HTTPURLResponse(
++              url: request.url!, statusCode: 206, httpVersion: nil,
++              headerFields: ["Content-Range": "bytes 5-9/100", "Content-Length": "5"])!)
++          try receive(body)
++        }, sleep: { _ in })
++      let exchange = TestRangeStore(folder: folder).wrap(live)
++      var request = URLRequest(url: URL(string: "https://updates.cdn-apple.com/a.ipsw")!)
++      request.setValue("bytes=5-9", forHTTPHeaderField: "Range")
++      func read() async throws -> (String?, Data) {
++        var range: String?, got = Data()
++        try await exchange.perform(
++          request, { range = $0.value(forHTTPHeaderField: "Content-Range") }, { got.append($0) })
++        return (range, got)
++      }
++      _ = try await read()
++      _ = try await read()
++      var count = await calls.count
++      XCTAssertEqual(count, 2, "without the folder nothing is kept")
++      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++      defer { try? FileManager.default.removeItem(at: folder) }
++      _ = try await read()
++      let kept = try await read()
++      count = await calls.count
++      XCTAssertEqual(count, 3)
++      XCTAssertEqual(kept.0, "bytes 5-9/100")
++      XCTAssertEqual(kept.1, body)
++      let file = try FileManager.default.contentsOfDirectory(
++        at: folder, includingPropertiesForKeys: nil)[0]
++      var bytes = try Data(contentsOf: file)
++      bytes[bytes.count - 1] ^= 1
++      try bytes.write(to: file)
++      let again = try await read()
++      count = await calls.count
++      XCTAssertEqual(count, 4)
++      XCTAssertEqual(again.1, body)
++    }
++  }
++
++  private actor Calls {
++    var count = 0
++    func add() { count += 1 }
++  }
++#endif

@@ -5,11 +5,12 @@ Google's first-stage ramdisks (vendor_boot "platform" ramdisk + init_boot ramdis
 partitions already on disk), with our changes:
   - no Qualcomm kernel modules: our kernel has every driver built in,
   - vendor is mounted without its stock AVB hash (it is the rebuilt one),
-  - Wi-Fi/Bluetooth firmware from this Mac (the drivers start before /vendor is mounted),
+  - this Mac's own firmware (the drivers start before /vendor is mounted),
   - /inqinit (our inqpart) runs first: on first boot it turns the Android area into named
     partitions, then starts Android's /init.
 """
 import gzip, stat, struct, subprocess
+from pathlib import PurePosixPath
 
 u32 = lambda b, o: struct.unpack_from("<I", b, o)[0]
 align = lambda n, p: (n + p - 1) // p * p
@@ -75,7 +76,7 @@ def ramdisks(init_boot, vendor_boot, lz4):
     return entries
 
 def build(init_boot, vendor_boot, fw, regdb, inqinit, lz4):
-    """fw: {linux firmware name: bytes}, only this Mac's brcm/... files; regdb: {name: bytes} (wireless-regdb)."""
+    """fw: {linux firmware name: bytes}, this Mac's own files; regdb: {name: bytes}, the files for every Mac (wireless-regdb, video decoder)."""
     e = ramdisks(init_boot, vendor_boot, lz4)
     for k in [k for k in e if k.startswith("lib/modules/") and k.endswith(".ko")]:
         del e[k]
@@ -90,10 +91,9 @@ def build(init_boot, vendor_boot, fw, regdb, inqinit, lz4):
     e[k] = (mode, ("\n".join(lines) + "\n").encode())
     d = stat.S_IFDIR | 0o755
     e["lib/firmware"] = (d, b"")
-    e["lib/firmware/brcm"] = (d, b"")
-    for name, data in sorted(fw.items()):
-        e["lib/firmware/" + name] = (reg, data)
-    for name, data in sorted(regdb.items()):
+    for name, data in sorted({**fw, **regdb}.items()):
+        for p in reversed(PurePosixPath(name).parents[:-1]):
+            e.setdefault(f"lib/firmware/{p}", (d, b""))
         e["lib/firmware/" + name] = (reg, data)
     e["inqinit"] = (stat.S_IFREG | 0o755, inqinit)
     raw = cpio_write(e)

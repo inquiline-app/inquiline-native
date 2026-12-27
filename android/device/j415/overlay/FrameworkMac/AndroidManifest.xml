@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sound goes to a connected screen by itself, as on macOS. Android keeps HDMI out of the automatic
+     choice on everything that is not a TV; the kernel offers this output only for a screen that says
+     it takes sound, so the built-in speaker stays the default with any other screen. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.inquiline.overlay.framework">
+    <overlay android:targetPackage="android"
+             android:isStatic="true" android:priority="10" />
+    <application android:hasCode="false" />
+</manifest>

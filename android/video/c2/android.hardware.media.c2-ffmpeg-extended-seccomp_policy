@@ -1,0 +1,23 @@
+# On top of the default policy (AOSP's for Codec2 services).
+
+# FFmpeg: threads, one per processor.
+eventfd2: 1
+sched_getaffinity: 1
+sysinfo: 1
+
+# This Android's native_handle_clone() copies descriptors with F_DUPFD_CLOEXEC.
+fcntl: 1
+dup3: 1
+
+# Threads take over the caller's scheduling when binder raises it.
+sched_getparam: 1
+sched_getscheduler: 1
+sched_setscheduler: 1
+sched_get_priority_max: 1
+sched_setaffinity: 1
+
+# Waiting on fences and message queues.
+epoll_create1: 1
+epoll_ctl: 1
+epoll_pwait: 1
+pselect6: 1

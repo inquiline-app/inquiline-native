@@ -1,27 +1,23 @@
 # SPDX-License-Identifier: MIT
-"""Boot step: make the new partitions startable.
+"""The startup files on the EFI partition.
 
-  ESP:  m1n1/boot.bin (m1n1 stage 2 + device trees + silent U-Boot), Image (our kernel, EFI stub),
-        initrd.img (Google's first-stage ramdisk + our changes, built here: initrd.py),
-        inquiline.env (kernel command line; U-Boot boots Image with bootefi), vendorfw/ (Asahi's firmware package).
-  Stub: the "InquilineOS" APFS container becomes a minimal macOS boot volume with its own
-        recoveryOS, from this Mac's Apple files (Asahi's StubInstaller, vendored, MIT), and
-        m1n1 stage 1 pointing at our ESP. Its recoveryOS finishes the install (step2.sh:
-        bputil + kmutil, with the Mac owner's password) the first time the user picks it in
-        Startup Options.
-Chain: Apple logo → m1n1 stage 1 → m1n1 stage 2 → U-Boot → Linux kernel → inqinit → Android init.
+  m1n1/boot.bin             Aurora's Aura + device trees + Aurora's U-Boot (startup_files)
+  EFI/BOOT/BOOTAA64.EFI     systemd-boot, which Aurora's U-Boot starts, with its loader/ entry: the kernel command line
+  Image, initrd.img         the kernel; Google's first-stage ramdisk with our changes, built here (initrd.py)
+  vendorfw/                 this Mac's firmware package, gathered by Aurora's installer
+
+Chain: Apple logo -> stage 1 (startup volume) -> Aura -> U-Boot -> systemd-boot -> Linux kernel -> inqinit -> Android init.
 """
-import contextlib, json, os, plistlib, shutil, subprocess, sys, tarfile, tempfile, zlib
+import os, shutil, subprocess, tarfile, uuid
 from pathlib import Path
-from . import asahi_path  # noqa: F401
-from . import events, initrd
+from . import disk, initrd, speaker, stage2
 
 # Kernel command line (pinned with Google's build: the vbmeta digest is that build's).
 # console=ttynull + logo.nologo: no kernel text or penguin on screen at start or shutdown.
 CMDLINE = ("appledrm.show_notch=1 console=ttynull consoleblank=0 log_buf_len=16M quiet loglevel=1 "
            "vt.global_cursor_default=0 logo.nologo panic=0 root=/dev/ram0 rdinit=/inqinit "
            "androidboot.hardware=android-desktop androidboot.hardware.platform=android-desktop "
-           "androidboot.slot_suffix=_a androidboot.boot_devices=soc/27bcc0000.nvme "
+           "androidboot.slot_suffix=_a "
            "androidboot.vbmeta.size=7680 androidboot.vbmeta.hash_alg=sha256 "
            "androidboot.vbmeta.digest=9118d58c024a0b43fef17a1dcdf6b999b5ea9cbc053fd4377d5d78c445b15692 "
            "androidboot.vbmeta.device_state=unlocked androidboot.verifiedbootstate=orange "
@@ -30,23 +26,44 @@ CMDLINE = ("appledrm.show_notch=1 console=ttynull consoleblank=0 log_buf_len=16M
            "androidboot.vendor.apex.com.android.hardware.audio.desktop=none "
            "firmware_class.path=/vendor/firmware")
 
-# U-Boot reads this (env import -t) and boots Image + initrd.img through the kernel's EFI stub.
-ENV = f"bootargs={CMDLINE}\n"
+# systemd-boot: one entry, started at once, no menu.
+LOADER = "default inquiline.conf\ntimeout menu-disabled\neditor no\nauto-entries no\nauto-firmware no\n"
+ENTRY = f"title Android\nlinux /Image\ninitrd /initrd.img\noptions {CMDLINE}"
+ENTRY_FILE = "loader/entries/inquiline.conf"
 
-NAME = "Inquiline Native"
+# Aurora's own GPU driver, drm/aurora, on M1 and M2 too. The kernel would give those to the older drm/asahi, which
+# can leave the GPU at a low clock on firmware 27.2 (aurora-silicon/linux#6652). M3 and later use drm/aurora anyway.
+# It needs firmware 27.2, which every installation with Aurora's disk layout has; one made by 0.1 or 0.2 has 13.5
+# and stays with drm/asahi.
+GPU = "aurora.g13_g14_support=0 drm_aurora.g13_g14_support=1"
+
+FIRST_PART = 101                        # inqpart.c shows Android's partitions with numbers from here
+
+def entry(esp_uuid, names=None):
+    """Android finds its disk by this partition's own ID, so no Mac's disk address is written anywhere.
+    names: Android's partitions inside the one partition macOS sees, in the order of their table; None on a
+    disk divided by 0.1 or 0.2, whose own table names them."""
+    e = f"{ENTRY} androidboot.boot_part_uuid={str(uuid.UUID(esp_uuid))}"
+    if names:
+        e += f" {GPU}"
+        e += " androidboot.partition_map=" + ";".join(f"nvme0n1p{FIRST_PART + i},{n}" for i, n in enumerate(names))
+    if len(e.partition("options ")[2]) >= 2048:           # arm64's COMMAND_LINE_SIZE
+        raise BootError("kernel command line too long")
+    return e + "\n"
+
+def partition_uuid(dev):
+    """dev: diskutil's name for a partition, or the folder it is mounted on."""
+    return disk.query("info", "-plist", str(dev))["DiskUUID"]
+
+OLD_FILES = ("inquiline.env",)          # up to 0.2: read by our own U-Boot
+
+CONFINED = "m1n1/boot-ctxr.bin"
 
 class BootError(Exception):
     pass
 
-def _read_part(dev, state, name):
-    e = next(x for x in state["entries"] if x[0] == name)
-    off, size = e[1], e[2]
-    with open(dev, "rb", buffering=0) as f:
-        f.seek(off)
-        return f.read(size)
-
 def firmware_files(pkg_dir):
-    """{name: bytes} from Asahi's firmware.tar (hard links resolved)."""
+    """{name: bytes} from firmware.tar (hard links resolved)."""
     out = {}
     with tarfile.open(Path(pkg_dir) / "firmware.tar") as t:
         for m in t.getmembers():
@@ -56,23 +73,35 @@ def firmware_files(pkg_dir):
                 out[m.name] = out[m.linkname]
     return out
 
-def build_initrd(state, kit, tools, pkg_dir, device_class):
-    from .assemble import device_files
-    fw = firmware_files(pkg_dir)
-    dev = f"/dev/r{state['area']['dev']}"
-    return make_initrd(_read_part(dev, state, "init_boot_a"), _read_part(dev, state, "vendor_boot_a"),
-                       kit, tools, fw, list(device_files(device_class, fw).values()))
-
 def make_initrd(init_boot, vendor_boot, kit, tools, fw, device_files):
-    mine = {n: fw[n] for n in device_files if n.startswith("brcm/")}
+    # All of them: every driver is built in, and each may look for its file before Android's disk is there.
+    mine = {n: fw[n] for n in device_files}
     reg = {n: (Path(kit) / "guest/gbnet/firmware" / n).read_bytes() for n in ("regulatory.db", "regulatory.db.p7s")}
-    return initrd.build(init_boot, vendor_boot, mine, reg, (Path(kit) / "boot/inqinit").read_bytes(), str(Path(tools) / "lz4"))
+    # The video decoder's firmware (Aurora's own) for every chip; its driver takes the one it needs.
+    video = {"apple/" + f.name: f.read_bytes() for f in sorted((Path(kit) / "guest/video/firmware").glob("avd-fw-*.bin"))}
+    return initrd.build(init_boot, vendor_boot, mine, {**reg, **video}, (Path(kit) / "boot/inqinit").read_bytes(), str(Path(tools) / "lz4"))
 
-def esp_files(kit, initrd_img):
-    """Everything on the ESP that comes from our kit: {path: bytes}."""
+def entry_file(kit, esp_uuid, names=None):
+    text = entry(esp_uuid, names)
+    if (Path(kit) / "boot/show-log").exists():    # test updates that must show where a start stops
+        text = text.replace("console=ttynull", "console=tty0").replace("quiet loglevel=1 ", "loglevel=3 softlockup_panic=1 ")
+    return {ENTRY_FILE: text.encode()}
+
+def startup_files(kit, esp, device_class):
+    """The second startup stage for this Mac. A Mac that starts from CONFINED (the newest chips; Aurora's
+    installer put it there) loads only a limited size, so both files hold just its own device trees."""
+    common = (Path(kit) / "boot/boot.bin").read_bytes()
+    if not (Path(esp) / CONFINED).exists():
+        return {"m1n1/boot.bin": common}
+    mine = stage2.for_board(common, device_class)
+    return {"m1n1/boot.bin": mine, CONFINED: mine}
+
+def esp_files(kit, initrd_img, esp_uuid, names=None):
+    """What starts Android: everything on the ESP from our kit but the second startup stage."""
     kit = Path(kit)
-    return {"m1n1/boot.bin": (kit / "boot/boot.bin").read_bytes(), "Image": (kit / "boot/Image").read_bytes(),
-            "initrd.img": initrd_img, "inquiline.env": ENV.encode()}
+    return {"EFI/BOOT/BOOTAA64.EFI": (kit / "boot/BOOTAA64.EFI").read_bytes(),
+            "loader/loader.conf": LOADER.encode(), **entry_file(kit, esp_uuid, names),
+            "Image": (kit / "boot/Image").read_bytes(), "initrd.img": initrd_img}
 
 def stage_esp(mnt, files):
     """Writes the files next to the ones in use, on the disk for good. commit_esp switches to them."""
@@ -87,144 +116,15 @@ def stage_esp(mnt, files):
 def commit_esp(mnt, files):
     for n in files:
         os.replace(Path(mnt) / (n + ".new"), Path(mnt) / n)
+    if "m1n1/boot.bin" in files:
+        for n in OLD_FILES:
+            (Path(mnt) / n).unlink(missing_ok=True)
     subprocess.run(["sync"])
 
-def fill_esp(state, kit, pkg_dir, initrd_img):
-    from .disk import dutil
-    d = dutil()
-    esp = state["esp"]["dev"]
-    mnt = d.mount(esp)
-    try:
-        files = esp_files(kit, initrd_img)
-        stage_esp(mnt, files)
-        commit_esp(mnt, files)
-        if os.path.exists(f"{mnt}/vendorfw"):
-            shutil.rmtree(f"{mnt}/vendorfw")
-        shutil.copytree(pkg_dir, f"{mnt}/vendorfw")
+def keep_speakers(vendorfw, mnt):
+    """The speaker tuning, for the next update. Losing it only costs collecting it again."""
+    src, dst = Path(vendorfw) / speaker.FOLDER, Path(mnt) / "vendorfw" / speaker.FOLDER
+    if src.exists() and not speaker.usable(dst.parent):
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst, copy_function=shutil.copyfile)
         subprocess.run(["sync"])
-    finally:
-        subprocess.run(["diskutil", "unmount", esp], stdout=subprocess.DEVNULL)
-
-class LocalPkg:
-    """zipfile.ZipFile look-alike over the Apple files the app fetched (index.json from
-    AppleFiles.swift keeps each entry's size, CRC and attributes)."""
-    class Info:
-        def __init__(self, name, size, crc, attr, is_dir=False):
-            self.filename, self.file_size, self.CRC, self.external_attr, self._dir = name, size, crc, attr, is_dir
-        def is_dir(self):
-            return self._dir
-
-    def __init__(self, root):
-        self.root = Path(root)
-        idx = json.loads((self.root / "index.json").read_text())
-        self.files = {e["name"]: self.Info(e["name"], e["size"], e["crc"], e["attr"]) for e in idx}
-        dirs = set()
-        for n in self.files:
-            parts = n.split("/")[:-1]
-            for i in range(1, len(parts) + 1):
-                dirs.add("/".join(parts[:i]) + "/")
-        self.dirs = {n: self.Info(n, 0, 0, 0o40755 << 16, True) for n in dirs}
-
-    def getinfo(self, name):
-        if name in self.files:
-            return self.files[name]
-        raise KeyError(name)
-
-    def open(self, name):
-        if name not in self.files:
-            raise KeyError(name)
-        return open(self.root / name, "rb")
-
-    def infolist(self):
-        return sorted(self.dirs.values(), key=lambda i: i.filename) + sorted(self.files.values(), key=lambda i: i.filename)
-
-    def verify(self, skip=()):
-        """CRC of every file (the app downloads them; zip CRCs catch any damage)."""
-        for n, i in self.files.items():
-            if n in skip:
-                continue
-            c = 0
-            with open(self.root / n, "rb") as f:
-                while b := f.read(1 << 20):
-                    c = zlib.crc32(b, c)
-            if c != i.CRC or (self.root / n).stat().st_size != i.file_size:
-                raise BootError(f"Apple file damaged: {n}")
-
-def system_volume_uuid(vgid):
-    """UUID of a macOS System volume by its volume group. Not from cur_os.sys_volume: for the running
-    macOS that is the mounted snapshot (disk4s1s1), whose UUID does not exist in recoveryOS."""
-    r = subprocess.run(["diskutil", "apfs", "listVolumeGroups", "-plist"], capture_output=True, check=True)
-    for c in plistlib.loads(r.stdout)["Containers"]:
-        for g in c["VolumeGroups"]:
-            if g["APFSVolumeGroupUUID"] == vgid:
-                for v in g["Volumes"]:
-                    if v["Role"] == "System":
-                        info = plistlib.loads(subprocess.run(["diskutil", "info", "-plist", v["DeviceIdentifier"]],
-                                                             capture_output=True, check=True).stdout)
-                        return info["VolumeUUID"]
-    raise BootError("could not find the macOS system volume")
-
-def make_startup_disk(ins, owner, password):
-    """Makes the new volume the startup disk, so that holding the power button opens its own
-    recoveryOS at once (Asahi's step 1 does the same). step2.sh gives macOS back at the end.
-    Not fatal: without it step2.sh does this itself, at the cost of one more trip to Recovery."""
-    if not (owner and password):
-        return False
-    events.step("bless")
-    r = subprocess.run(["bless", "--setBoot", "--device", "/dev/" + ins.osi.sys_volume, "--user", owner, "--stdinpass"],
-                       input=password.encode(), stdout=sys.stderr)
-    return r.returncode == 0
-
-def install_stub(state, kit, apple_dir, owner=None, password=None):
-    """Asahi's stub install into the InquilineOS container, then m1n1 stage 1."""
-    import util, stub, osenum, system, m1n1
-    from .disk import dutil
-    util.DISTRO = stub.DISTRO = NAME
-    sysinfo = system.SystemInfo()
-    d = dutil()
-    sysdisk = d.find_system_disk()
-    parts = d.get_partitions(sysdisk)
-    osinfo = osenum.OSEnum(sysinfo, d, sysdisk)
-    osinfo.collect(parts)
-    cur_os = next((o for p in parts for o in (p.os or []) if o.version and sysinfo.boot_uuid == o.vgid), None)
-    if cur_os is None:
-        raise BootError("could not find the running macOS")
-    stub_disk = state["stub"]
-    sparts = parts if stub_disk.startswith(sysdisk + "s") else d.get_partitions(stub_disk.rsplit("s", 1)[0])
-    part = next(p for p in sparts if p.name == stub_disk)
-
-    pkg = LocalPkg(apple_dir)
-    ins = stub.StubInstaller(sysinfo, d, osinfo)
-    ins.pkg = pkg
-    ins.install_version = "13.5"
-    ins.owner = owner
-    # step2.sh makes macOS the startup disk again at the end (Android only from Startup Options).
-    ins.macos_volume = system_volume_uuid(cur_os.vgid)
-    with tempfile.TemporaryDirectory(prefix="inq-stub-") as t:
-        # StubInstaller reads logo.icns and step2/ from the working directory.
-        shutil.copytree(Path(asahi_path._here) / "step2", f"{t}/step2")
-        shutil.copyfile("/System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns", f"{t}/logo.icns")
-        cwd = os.getcwd()
-        os.chdir(t)
-        try:
-            ins.prepare_volume(part)
-            ins.check_volume()
-            ins.install_files(cur_os)
-        finally:
-            os.chdir(cwd)
-    esp_uuid = state["esp"]["uuid"].lower()
-    m1n1.build(str(Path(kit) / "boot/m1n1-stage1.bin"), ins.boot_obj_path,
-               [f"chosen.asahi,efi-system-partition={esp_uuid}", f"chainload={esp_uuid};m1n1/boot.bin"])
-    blessed = make_startup_disk(ins, owner, password)     # before prepare_for_step2 hides the volume
-    ins.prepare_for_step2()
-    return {"vgid": ins.osi.vgid, "system": ins.osi.system, "blessed": blessed}
-
-def run(state, kit, tools, apple_dir, pkg_dir, device_class, owner=None, password=None):
-    with contextlib.redirect_stdout(sys.stderr):      # Asahi code prints progress text
-        events.step("initrd")
-        img = build_initrd(state, kit, tools, pkg_dir, device_class)
-        events.step("esp")
-        fill_esp(state, kit, pkg_dir, img)
-        events.step("stub")
-        LocalPkg(apple_dir).verify()
-        return install_stub(state, kit, apple_dir, owner, password)

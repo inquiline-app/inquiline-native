@@ -13,7 +13,8 @@ What we change in the projects below is in this repository. For the parts under 
 | Component | Version | License | Source | Changes |
 |---|---|---|---|---|
 | [Sparkle](https://sparkle-project.org) | 2.10.1 | MIT, with parts under other permissive licenses | <https://github.com/sparkle-project/Sparkle> | none |
-| [Asahi Linux installer](https://github.com/AsahiLinux/asahi-installer) | see `installer/core/asahi/UPSTREAM` | MIT | <https://github.com/AsahiLinux/asahi-installer> | `installer/core/asahi` |
+| [Aurora Silicon installer](https://github.com/aurora-silicon/aurora-installer), from the [Asahi Linux installer](https://github.com/AsahiLinux/asahi-installer) | ea98e86 | MIT | <https://github.com/aurora-silicon/aurora-installer> | `app/aurora-installer.patch` |
+| [aurora-speaker-tuning](https://github.com/aurora-silicon/speakerguardd) | e90a629 | MIT | <https://github.com/aurora-silicon/speakerguardd> | none |
 | [gbos-vm](https://github.com/skylartaylor/gbos-vm) image scripts | 3b08ed2 | MIT, © 2026 Skylar Taylor-Barrick | <https://github.com/skylartaylor/gbos-vm> | `installer/vendor-scripts` |
 | [CPython](https://www.python.org), built by python-build-standalone | 3.13.18 | PSF-2.0 | <https://github.com/astral-sh/python-build-standalone> | none |
 | [lz4](https://github.com/lz4/lz4) | 1.10.0 | BSD-2-Clause; the `lz4` program GPL-2.0-or-later | <https://github.com/lz4/lz4> | none |
@@ -25,23 +26,28 @@ What we change in the projects below is in this repository. For the parts under 
 
 | Component | Version | License | Source | Changes |
 |---|---|---|---|---|
-| [Linux](https://www.kernel.org), Asahi's | asahi-7.2.12-3 | GPL-2.0-only | <https://github.com/AsahiLinux/linux> | `kernel/inquiline.patch`, `kernel/config` |
-| [m1n1](https://github.com/AsahiLinux/m1n1) | v2.0.1-4-g1c6e5d89 | MIT, with parts under other licenses | <https://github.com/AsahiLinux/m1n1> | `boot/m1n1.patch` |
-| [U-Boot](https://github.com/AsahiLinux/u-boot), Asahi's | b33034a | GPL-2.0-or-later | <https://github.com/AsahiLinux/u-boot> | `boot/u-boot.patch`, `boot/build.sh` |
+| [Linux](https://www.kernel.org), Aurora Silicon's | 418f778 | GPL-2.0-only | <https://github.com/aurora-silicon/linux> | `kernel/inquiline.patch`, `kernel/config` |
+| [Aura](https://github.com/aurora-silicon/aura), from [m1n1](https://github.com/AsahiLinux/m1n1) | 4c14bc6 | GPL-2.0, with parts under MIT and other licenses | <https://github.com/aurora-silicon/aura> | none; its logo is Aurora Silicon's |
+| [U-Boot](https://github.com/aurora-silicon/u-boot), Aurora Silicon's | 0a7f046 | GPL-2.0-or-later | <https://github.com/aurora-silicon/u-boot> | `boot/build.sh` |
+| [systemd-boot](https://github.com/systemd/systemd) | 255.4-1ubuntu8.19 | LGPL-2.1-or-later | <https://launchpad.net/ubuntu/+source/systemd> | none |
 
 ## Added to Android
 
 | Component | Version | License | Source | Changes |
 |---|---|---|---|---|
-| [Mesa](https://mesa3d.org) (Asahi, Honeykrisp) | 26.2.4 | MIT | <https://gitlab.freedesktop.org/mesa/mesa> | `android/mesa` |
+| [Mesa](https://mesa3d.org), Aurora Silicon's | da857cc | MIT | <https://github.com/aurora-silicon/mesa> | `android/mesa` |
 | [libdrm](https://gitlab.freedesktop.org/mesa/drm) | 2.4.133 | MIT | <https://gitlab.freedesktop.org/mesa/drm> | none |
-| Android's audio service | Android 17 | Apache-2.0 | <https://android.googlesource.com> | `android/audio` |
-| Android's virtual-device services: Bluetooth, KeyMint, Gatekeeper, boot control, DRM composer | CI build 16373615 | Apache-2.0 | <https://android.googlesource.com> | none; Gatekeeper is signed with our key |
+| Android's audio service | ad6c3f9 | Apache-2.0 | <https://android.googlesource.com/platform/hardware/interfaces> | `android/audio` |
+| Android's DRM composer | 5b367c5 | Apache-2.0 | <https://android.googlesource.com/platform/external/drm_hwcomposer> | `android/display` |
+| Android's virtual-device services: Bluetooth, KeyMint, Gatekeeper, boot control | CI build 16373615 | Apache-2.0 | <https://android.googlesource.com> | none; Gatekeeper is signed with our key |
 | [minigbm](https://chromium.googlesource.com/chromiumos/platform/minigbm) | as in that build | BSD-3-Clause | <https://android.googlesource.com/platform/external/minigbm> | none |
-| Camera service (AOSP's external camera provider) | Android 17 | Apache-2.0 | <https://android.googlesource.com> | `android/camera`, `android/device/j415/camera` |
+| Camera service (AOSP's external camera provider) | ad6c3f9 | Apache-2.0 | <https://android.googlesource.com/platform/hardware/interfaces> | `android/camera`, `android/device/j415/camera` |
 | Sensors service (AOSP example) | Android 17 | Apache-2.0 | <https://android.googlesource.com> | `android/device/j415/sensors` |
-| [speakersafetyd](https://github.com/AsahiLinux/speakersafetyd) | 2.0.1 | MIT | <https://github.com/AsahiLinux/speakersafetyd> | `android/audio/speakersafetyd-main.rs` |
-| [asahi-audio](https://github.com/AsahiLinux/asahi-audio) speaker filters | 4.2 | MIT | <https://github.com/AsahiLinux/asahi-audio> | converted for Android: `android/audio/ir_j415.h`, `android/audio/ir_j313.h` |
-| [triforce](https://github.com/chadmed/triforce) microphone filter, © James Calligeros | c109cae | GPL-2.0-or-later | <https://github.com/chadmed/triforce> | rewritten in C: `android/audio/macmic.c`, under the same license |
-| [alsa-lib](https://www.alsa-project.org) | 1.2.14 | LGPL-2.1-or-later | <https://www.alsa-project.org/files/pub/lib/> | none; a separate dynamic library |
+| [speakerguardd](https://github.com/aurora-silicon/speakerguardd) | e90a629 | MIT | <https://github.com/aurora-silicon/speakerguardd> | started by `android/audio/inq-speakerguard.c` |
+| [WebRTC](https://webrtc.org) noise suppression | as in Android 17 | BSD-3-Clause | <https://android.googlesource.com/platform/external/webrtc> | used by `android/audio/noise` |
+| [FFmpeg](https://ffmpeg.org), video decoders only | 9.0.3 | LGPL-2.1-or-later | <https://ffmpeg.org> | `android/video/v4l2-request.patch`, `android/video/ffmpeg-android.patch` |
+| [ffmpeg_codec2](https://github.com/LineageOS/android_external_stagefright-plugins), LineageOS's | as in `android/video/c2` | Apache-2.0 | <https://github.com/LineageOS/android_external_stagefright-plugins> | `android/video/c2` |
+| [v4l2_codec2](https://android.googlesource.com/platform/external/v4l2_codec2), the video encoder | as in `android/video/c2` | BSD-3-Clause | <https://android.googlesource.com/platform/external/v4l2_codec2> | `android/video/c2/v4l2_codec2` |
+| libchrome, libyuv, minijail, libcap | as in Android 17 | BSD-3-Clause | <https://android.googlesource.com> | none |
+| [avd-fw](https://github.com/aurora-silicon/avd-fw), for the video decoder | as published there | MIT | <https://github.com/aurora-silicon/avd-fw> | none |
 | [tinyalsa](https://github.com/tinyalsa/tinyalsa) | as in Android 17 | BSD-3-Clause | <https://android.googlesource.com/platform/external/tinyalsa_new> | plugins switched on and put first: `android/audio/tinyalsa-plugins.py` |

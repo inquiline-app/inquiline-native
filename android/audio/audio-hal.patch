@@ -1,5 +1,5 @@
 diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
-index 8a35a73f..32700454 100644
+index 8a35a73f..c2da4a83 100644
 --- a/audio/aidl/default/ModulePrimary.cpp
 +++ b/audio/aidl/default/ModulePrimary.cpp
 @@ -33,6 +33,7 @@ using aidl::android::hardware::audio::common::isBitPositionFlagSet;
@@ -10,7 +10,19 @@ index 8a35a73f..32700454 100644
  using aidl::android::media::audio::common::AudioInputFlags;
  using aidl::android::media::audio::common::AudioIoFlags;
  using aidl::android::media::audio::common::AudioOffloadInfo;
-@@ -154,7 +155,13 @@ int32_t ModulePrimary::getNominalLatencyMs(const AudioPortConfig& portConfig) {
+@@ -45,6 +46,11 @@ using aidl::android::media::audio::common::MicrophoneInfo;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++ModulePrimary::ModulePrimary(std::unique_ptr<Configuration>&& config)
++    : Module(Type::DEFAULT, std::move(config)) {
++    StreamPrimary::watchNoiseSuppressionSwitch();
++}
++
+ ndk::ScopedAStatus ModulePrimary::getTelephony(std::shared_ptr<ITelephony>* _aidl_return) {
+     if (!mTelephony) {
+         mTelephony = ndk::SharedRefBase::make<Telephony>();
+@@ -154,7 +160,13 @@ int32_t ModulePrimary::getNominalLatencyMs(const AudioPortConfig& portConfig) {
      // the virtual Android device implementation to pass CTS. Hardware implementations
      // should have significantly lower latency.
      static constexpr int32_t kStandardLatencyMs = 85;
@@ -25,7 +37,7 @@ index 8a35a73f..32700454 100644
  }
  
  ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig& in_config,
-@@ -169,4 +176,17 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
+@@ -169,4 +181,21 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
      return ndk::ScopedAStatus::ok();
  }
  
@@ -34,10 +46,14 @@ index 8a35a73f..32700454 100644
 +    // An analog wired device (3.5 mm jack) is on the same ALSA card as the built-in speaker
 +    // and microphone. Its port keeps the profiles from the configuration, as described for
 +    // analog headsets in Module::connectExternalDevice.
-+    if (audioPort->ext.getTag() == AudioPortExt::device &&
-+        audioPort->ext.get<AudioPortExt::device>().device.type.connection ==
-+                AudioDeviceDescription::CONNECTION_ANALOG) {
-+        return ndk::ScopedAStatus::ok();
++    // A screen's sound has a card of its own that takes what the primary output sends.
++    if (audioPort->ext.getTag() == AudioPortExt::device) {
++        const auto& connection =
++                audioPort->ext.get<AudioPortExt::device>().device.type.connection;
++        if (connection == AudioDeviceDescription::CONNECTION_ANALOG ||
++            connection == AudioDeviceDescription::CONNECTION_HDMI) {
++            return ndk::ScopedAStatus::ok();
++        }
 +    }
 +    return Module::populateConnectedDevicePort(audioPort, nextPortId);
 +}
@@ -72,10 +88,20 @@ index d727dae3..14b5ae30 100644
          // Prevent kernel stalls from XRUN recovery: disable the stop threshold
          // and rely on the ALSA driver to automatically insert silence on underrun.
 diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
-index 0d2bf67c..c1997b79 100644
+index 0d2bf67c..9d27fe28 100644
 --- a/audio/aidl/default/include/core-impl/ModulePrimary.h
 +++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
-@@ -52,6 +52,9 @@ class ModulePrimary final : public Module {
+@@ -22,8 +22,7 @@ namespace aidl::android::hardware::audio::core {
+ 
+ class ModulePrimary final : public Module {
+   public:
+-    ModulePrimary(std::unique_ptr<Configuration>&& config)
+-        : Module(Type::DEFAULT, std::move(config)) {}
++    ModulePrimary(std::unique_ptr<Configuration>&& config);
+ 
+     ndk::ScopedAStatus getFlushFromFrameSupport(
+             const ::aidl::android::media::audio::common::AudioPortConfig& in_config,
+@@ -52,6 +51,9 @@ class ModulePrimary final : public Module {
              int32_t bufferSizeFrames, int32_t frameSizeBytes, MmapBufferDescriptor* desc) override;
      int32_t getNominalLatencyMs(
              const ::aidl::android::media::audio::common::AudioPortConfig& portConfig) override;
@@ -85,11 +111,62 @@ index 0d2bf67c..c1997b79 100644
  
    private:
      ChildInterface<ITelephony> mTelephony;
+diff --git a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
+index cc20b441..29cd58d5 100644
+--- a/audio/aidl/default/include/core-impl/StreamPrimary.h
++++ b/audio/aidl/default/include/core-impl/StreamPrimary.h
+@@ -17,6 +17,8 @@
+ #pragma once
+ 
+ #include <mutex>
++#include <atomic>
++#include <memory>
+ #include <vector>
+ 
+ #include <android-base/thread_annotations.h>
+@@ -31,6 +33,9 @@ class StreamPrimary : public StreamAlsaNonBlock {
+   public:
+     StreamPrimary(StreamContext* context, const Metadata& metadata);
+ 
++    // Offers noise suppression to the desktop's video chat panel and follows its switch.
++    static void watchNoiseSuppressionSwitch();
++
+     // Methods of 'DriverInterface'.
+     ::android::status_t init(DriverCallbackInterface* callback) override;
+     ::android::status_t drain(StreamDescriptor::DrainMode mode) override;
+@@ -45,6 +50,13 @@ class StreamPrimary : public StreamAlsaNonBlock {
+ 
+     // Overridden methods of 'StreamCommonImpl', called on a Binder thread.
+     ndk::ScopedAStatus setConnectedDevices(const ConnectedDevices& devices) override;
++    ndk::ScopedAStatus updateMetadataCommon(const Metadata& metadata) override;
++    ndk::ScopedAStatus addEffect(
++            const std::shared_ptr<::aidl::android::hardware::audio::effect::IEffect>& in_effect)
++            override;
++    ndk::ScopedAStatus removeEffect(
++            const std::shared_ptr<::aidl::android::hardware::audio::effect::IEffect>& in_effect)
++            override;
+ 
+   protected:
+     std::vector<alsa::DeviceProfile> getDeviceProfiles() override;
+@@ -69,7 +81,13 @@ class StreamPrimary : public StreamAlsaNonBlock {
+     mutable std::mutex mLock;
+     AlsaDeviceId mAlsaDeviceId GUARDED_BY(mLock) = kStubDeviceId;
+ 
++    // Noise suppression for recording: how many times apps have asked for it, and whether
++    // anything but speech recognition listens (that wants the sound as it is).
++    std::atomic<int> mNoiseSuppressors = 0;
++    std::atomic<bool> mMayProcessInput;
++
+     // Used by the worker thread only.
++    std::unique_ptr<void, void (*)(void*)> mSuppressor{nullptr, nullptr};
+     AlsaDeviceId mCurrAlsaDeviceId = kStubDeviceId;
+ };
+ 
 diff --git a/audio/aidl/default/primary/PrimaryMixer.h b/audio/aidl/default/primary/PrimaryMixer.h
-index 760d42f3..96ec1bd0 100644
+index 760d42f3..4df8ea7c 100644
 --- a/audio/aidl/default/primary/PrimaryMixer.h
 +++ b/audio/aidl/default/primary/PrimaryMixer.h
-@@ -24,8 +24,12 @@ class PrimaryMixer : public alsa::Mixer {
+@@ -24,8 +24,14 @@ class PrimaryMixer : public alsa::Mixer {
    public:
      static constexpr int kInvalidAlsaCard = -1;
      static constexpr int kInvalidAlsaDevice = -1;
@@ -97,6 +174,8 @@ index 760d42f3..96ec1bd0 100644
 +    // The Mac's own sound card: MAC_CARD of our tinyalsa, which finds the real card by name.
 +    static constexpr int kAlsaCard = 32;
      static constexpr int kAlsaDevice = 0;
++    // The connected screen's sound card: MAC_SCREEN_CARD of our tinyalsa.
++    static constexpr int kAlsaScreenCard = 33;
 +    // The built-in microphones. Not the headset microphone's device, so that a running stream
 +    // is reopened when a headset is plugged in or out.
 +    static constexpr int kAlsaBuiltInMicDevice = 8;
@@ -104,10 +183,111 @@ index 760d42f3..96ec1bd0 100644
      static PrimaryMixer& getInstance();
  
 diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
-index cbcefde7..451e8e9f 100644
+index cbcefde7..770e568d 100644
 --- a/audio/aidl/default/primary/StreamPrimary.cpp
 +++ b/audio/aidl/default/primary/StreamPrimary.cpp
-@@ -89,6 +89,16 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+@@ -16,11 +16,15 @@
+ 
+ #define LOG_TAG "AHAL_StreamPrimary"
+ 
++#include <dlfcn.h>
++
++#include <algorithm>
+ #include <cstdio>
+ 
+ #include <Log.h>
+ #include <android-base/parseint.h>
+ #include <android-base/properties.h>
++#include <aidl/android/hardware/audio/effect/IEffect.h>
+ #include <audio_utils/clock.h>
+ #include <error/Result.h>
+ #include <error/expected_utils.h>
+@@ -29,18 +33,75 @@
+ 
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
++using aidl::android::hardware::audio::effect::Descriptor;
++using aidl::android::hardware::audio::effect::IEffect;
+ using aidl::android::media::audio::common::AudioDevice;
+ using aidl::android::media::audio::common::AudioDeviceAddress;
+ using aidl::android::media::audio::common::AudioDeviceDescription;
+ using aidl::android::media::audio::common::AudioDeviceType;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
++using aidl::android::media::audio::common::AudioSource;
+ using aidl::android::media::audio::common::MicrophoneInfo;
+ using android::base::GetBoolProperty;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++namespace {
++
++// Android's own noise suppressor, as a library for the sound service.
++struct Suppressor {
++    void* (*create)(int rate, int channels) = nullptr;
++    void (*destroy)(void*) = nullptr;
++    int (*process)(void*, int16_t* samples, size_t frames, bool wanted) = nullptr;
++    void (*watchPanel)() = nullptr;
++};
++
++const Suppressor& suppressor() {
++    static const Suppressor instance = [] {
++        Suppressor s;
++        if (void* lib = dlopen("libmacns.so", RTLD_NOW); lib != nullptr) {
++            s.create = reinterpret_cast<decltype(s.create)>(dlsym(lib, "macns_create"));
++            s.destroy = reinterpret_cast<decltype(s.destroy)>(dlsym(lib, "macns_destroy"));
++            s.process = reinterpret_cast<decltype(s.process)>(dlsym(lib, "macns_process"));
++            s.watchPanel = reinterpret_cast<decltype(s.watchPanel)>(dlsym(lib, "macns_watch_panel"));
++        } else {
++            LOG(WARNING) << "no noise suppressor: " << dlerror();
++        }
++        return s;
++    }();
++    return instance;
++}
++
++bool isNoiseSuppressor(const std::shared_ptr<IEffect>& effect) {
++    // Descriptor::EFFECT_TYPE_UUID_NS of the effects interface.
++    static const ::aidl::android::media::audio::common::AudioUuid kNoiseSuppression{
++            0x58b4b260, 0x8e06, 0x11e0, 0xaa8e, {0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}};
++    Descriptor descriptor;
++    return effect != nullptr && effect->getDescriptor(&descriptor).isOk() &&
++           descriptor.common.id.type == kNoiseSuppression;
++}
++
++bool mayProcessInput(const StreamCommonInterface::Metadata& metadata) {
++    const auto* sink = std::get_if<SinkMetadata>(&metadata);
++    return sink != nullptr &&
++           std::any_of(sink->tracks.begin(), sink->tracks.end(), [](const auto& track) {
++               switch (track.source) {
++                   case AudioSource::VOICE_RECOGNITION:
++                   case AudioSource::HOTWORD:
++                   case AudioSource::UNPROCESSED:
++                   case AudioSource::ULTRASOUND:
++                       return false;
++                   default:
++                       return true;
++               }
++           });
++}
++
++}  // namespace
++
+ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+-    : StreamAlsaNonBlock(context, metadata, 0 /*readWriteRetries*/), mStubDriver(getContext()) {
++    : StreamAlsaNonBlock(context, metadata, 0 /*readWriteRetries*/), mStubDriver(getContext()),
++      mMayProcessInput(mayProcessInput(metadata)) {
+     context->startStreamDataProcessor();
+ }
+ 
+@@ -65,6 +126,7 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+ }
+ 
+ ::android::status_t StreamPrimary::standby() {
++    mSuppressor.reset();  // the next recording starts with nothing of this one
+     return isStubStreamOnWorker() ? mStubDriver.standby() : StreamAlsaNonBlock::standby();
+ }
+ 
+@@ -89,10 +151,31 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
  
  ::android::status_t StreamPrimary::transfer(void* buffer, size_t frameCount,
                                              size_t* actualFrameCount, int32_t* latencyMs) {
@@ -124,12 +304,79 @@ index cbcefde7..451e8e9f 100644
      if (isStubStreamOnWorker()) {
          return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
      }
-@@ -144,6 +154,9 @@ bool StreamPrimary::isStubStream() {
+-    return StreamAlsaNonBlock::transfer(buffer, frameCount, actualFrameCount, latencyMs);
++    RETURN_STATUS_IF_ERROR(
++            StreamAlsaNonBlock::transfer(buffer, frameCount, actualFrameCount, latencyMs));
++    if (mIsInput && mMayProcessInput && suppressor().process != nullptr) {
++        if (!mSuppressor) {
++            mSuppressor = {suppressor().create(mConfig->rate, mConfig->channels),
++                           suppressor().destroy};
++        }
++        const int lateFrames = suppressor().process(mSuppressor.get(), static_cast<int16_t*>(buffer),
++                                                    *actualFrameCount, mNoiseSuppressors > 0);
++        *latencyMs += lateFrames * 1000 / static_cast<int>(mConfig->rate);
++    }
++    return ::android::OK;
+ }
+ 
+ ::android::status_t StreamPrimary::refinePosition(StreamDescriptor::Position* position) {
+@@ -128,6 +211,46 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+     return StreamAlsaNonBlock::setConnectedDevices(devices);
+ }
+ 
++// static
++void StreamPrimary::watchNoiseSuppressionSwitch() {
++    if (suppressor().watchPanel != nullptr) suppressor().watchPanel();
++}
++
++ndk::ScopedAStatus StreamPrimary::addEffect(const std::shared_ptr<IEffect>& in_effect) {
++    if (!mIsInput || suppressor().process == nullptr || !isNoiseSuppressor(in_effect)) {
++        return StreamAlsaNonBlock::addEffect(in_effect);
++    }
++    ++mNoiseSuppressors;
++    return ndk::ScopedAStatus::ok();
++}
++
++ndk::ScopedAStatus StreamPrimary::removeEffect(const std::shared_ptr<IEffect>& in_effect) {
++    if (!mIsInput || suppressor().process == nullptr || !isNoiseSuppressor(in_effect)) {
++        return StreamAlsaNonBlock::removeEffect(in_effect);
++    }
++    --mNoiseSuppressors;
++    return ndk::ScopedAStatus::ok();
++}
++
++ndk::ScopedAStatus StreamPrimary::updateMetadataCommon(const Metadata& metadata) {
++    if (std::holds_alternative<SinkMetadata>(metadata)) {
++        mMayProcessInput = mayProcessInput(metadata);
++    }
++    if (const auto* source = std::get_if<SourceMetadata>(&metadata); source != nullptr) {
++        // The framework reports the volume it has applied to every active track. The speaker
++        // plugin shapes the sound for how loud it plays: by the loudest one.
++        static const auto setLevel = [] {
++            void* plugin = dlopen("libmacspk.so", RTLD_NOW);
++            return plugin ? reinterpret_cast<void (*)(float)>(dlsym(plugin, "macspk_set_level"))
++                          : nullptr;
++        }();
++        float gain = 0;
++        for (const auto& track : source->tracks) gain = std::max(gain, track.gain);
++        if (setLevel != nullptr && gain > 0) setLevel(std::min(gain, 1.0f));
++    }
++    return StreamAlsaNonBlock::updateMetadataCommon(metadata);
++}
++
+ std::vector<alsa::DeviceProfile> StreamPrimary::getDeviceProfiles() {
+     return {alsa::DeviceProfile{.card = mCurrAlsaDeviceId.first,
+                                 .device = mCurrAlsaDeviceId.second,
+@@ -144,6 +267,13 @@ bool StreamPrimary::isStubStream() {
  // static
  StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
          const std::vector<AudioDevice>& devices) {
 +    if (!devices.empty() && devices[0].type.type == AudioDeviceType::IN_MICROPHONE) {
 +        return {primary::PrimaryMixer::kAlsaCard, primary::PrimaryMixer::kAlsaBuiltInMicDevice};
++    }
++    if (!devices.empty() &&
++        devices[0].type.connection == AudioDeviceDescription::CONNECTION_HDMI) {
++        return {primary::PrimaryMixer::kAlsaScreenCard, primary::PrimaryMixer::kAlsaDevice};
 +    }
      if (devices.empty() || devices[0].address.getTag() != AudioDeviceAddress::id) {
          return kDefaultCardAndDeviceId;

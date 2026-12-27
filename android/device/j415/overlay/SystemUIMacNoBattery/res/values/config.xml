@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- "rotate" and "headset" are Google's own entries. -->
+    <string-array name="config_statusBarIconsToExclude" translatable="false">
+        <item>rotate</item>
+        <item>headset</item>
+        <item>battery</item>
+    </string-array>
+    <!-- The desktop status bar, the lock screen and Quick Settings always draw the battery, at this
+         height; without a battery it would be a question mark. -->
+    <dimen name="status_bar_composable_battery_icon_height">0dp</dimen>
+</resources>

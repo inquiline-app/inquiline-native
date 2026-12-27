@@ -50,6 +50,67 @@ index 7b29c3d1..cc5e9b09 100644
              ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE,
              ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
              ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE,
+diff --git a/camera/device/default/ExternalCameraDeviceSession.cpp b/camera/device/default/ExternalCameraDeviceSession.cpp
+index 2633351a..d6321023 100644
+--- a/camera/device/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/default/ExternalCameraDeviceSession.cpp
+@@ -625,7 +625,13 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
+         mInflightFrames.insert(halReq->frameNumber);
+     }
+     // Send request to OutputThread for the rest of processing
+-    mOutputThread->submitRequest(halReq);
++    if (mOutputThread->submitRequest(halReq) != Status::OK) {
++        ALOGE("%s: the output thread has stopped after a device error", __FUNCTION__);
++        enqueueV4l2Frame(std::static_pointer_cast<V4L2Frame>(halReq->frameIn));
++        std::lock_guard<std::mutex> lk(mInflightFramesLock);
++        mInflightFrames.erase(halReq->frameNumber);
++        return Status::INTERNAL_ERROR;
++    }
+     mFirstRequest = false;
+     return Status::OK;
+ }
+@@ -2500,6 +2506,9 @@ Status ExternalCameraDeviceSession::OutputThread::allocateIntermediateBuffers(
+ Status ExternalCameraDeviceSession::OutputThread::submitRequest(
+         const std::shared_ptr<HalRequest>& req) {
+     std::unique_lock<std::mutex> lk(mRequestListLock);
++    if (mFailed) {
++        return Status::INTERNAL_ERROR;
++    }
+     mRequestList.push_back(req);
+     lk.unlock();
+     mRequestCond.notify_one();
+@@ -3020,6 +3029,19 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+ 
+     auto onDeviceError = [&](auto... args) {
+         ALOGE(args...);
++        // This thread ends here. Give every V4L2 frame it holds back to the driver: without
++        // buffers the camera stops delivering, and a request waiting for the next frame would
++        // keep flush() and close() waiting with it, with the camera left on.
++        std::list<std::shared_ptr<HalRequest>> reqs;
++        {
++            std::lock_guard<std::mutex> listLock(mRequestListLock);
++            mFailed = true;
++            reqs.swap(mRequestList);
++        }
++        reqs.push_front(req);
++        for (const auto& pending : reqs) {
++            parent->processCaptureRequestError(pending);
++        }
+         parent->notifyError(req->frameNumber, /*stream*/ -1, ErrorCode::ERROR_DEVICE);
+         signalRequestDone();
+         return false;
+diff --git a/camera/device/default/ExternalCameraDeviceSession.h b/camera/device/default/ExternalCameraDeviceSession.h
+index 789a71a3..c5fe87c7 100644
+--- a/camera/device/default/ExternalCameraDeviceSession.h
++++ b/camera/device/default/ExternalCameraDeviceSession.h
+@@ -217,6 +217,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
+         std::list<std::shared_ptr<HalRequest>> mRequestList;
+         bool mProcessingRequest = false;
+         uint32_t mProcessingFrameNumber = 0;
++        bool mFailed = false;  // the thread ended with a device error; takes no more requests
+ 
+         // V4L2 frameIn
+         // (MJPG decode)-> mYu12Frame
 diff --git a/camera/provider/default/ExternalCameraProvider.cpp b/camera/provider/default/ExternalCameraProvider.cpp
 index 89cc1040..d411772c 100644
 --- a/camera/provider/default/ExternalCameraProvider.cpp

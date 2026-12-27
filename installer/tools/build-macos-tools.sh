@@ -50,6 +50,13 @@ if [ -n "${POLICY_SRC:-}" ]; then
   cc $CFLAGS -I"$A/libsepol/include" "$POLICY_SRC" "$A/libsepol/src/libsepol.a" -o "$OUT/bin/guest_graphics_memfd_policy"
 fi
 
+log "aurora-speaker-tuning (Aurora Silicon speakerguardd, MIT)": compiles a Mac's own speaker tuning for the protection
+# SGSRC: the pinned speakerguardd checkout with its crates vendored (gb-m4/speaker on ASUS prepares it).
+if [ -n "${SGSRC:-}" ]; then
+  ( cd "$SGSRC" && CARGO_NET_OFFLINE=true cargo build --release -p aurora-speaker-tuning )
+  cp "$SGSRC/target/release/aurora-speaker-tuning" "$OUT/bin/"; strip -x "$OUT/bin/aurora-speaker-tuning"; codesign -f -s - "$OUT/bin/aurora-speaker-tuning"
+fi
+
 for b in "$OUT"/bin/*; do otool -L "$b" | grep -v -e /usr/lib/ -e /System/ -e ':$' && { echo "non-system dylib in $b" >&2; exit 1; }; done
 log done; ls -la "$OUT/bin"
 

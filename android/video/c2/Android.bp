@@ -1,0 +1,126 @@
+// Copyright (C) 2022 Michael Goffioul <michael.goffioul@gmail.com>
+// Copyright (C) 2025 KonstaKANG
+//
+// SPDX-License-Identifier: Apache-2.0
+
+cc_defaults {
+    name: "inquiline_ffmpeg_prebuilt",
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    export_include_dirs: ["ffmpeg/include"],
+}
+
+cc_prebuilt_library_static {
+    name: "libavcodec_inquiline",
+    defaults: ["inquiline_ffmpeg_prebuilt"],
+    srcs: ["ffmpeg/lib/libavcodec.a"],
+}
+
+cc_prebuilt_library_static {
+    name: "libavutil_inquiline",
+    defaults: ["inquiline_ffmpeg_prebuilt"],
+    srcs: ["ffmpeg/lib/libavutil.a"],
+}
+
+cc_prebuilt_library_static {
+    name: "libswscale_inquiline",
+    defaults: ["inquiline_ffmpeg_prebuilt"],
+    srcs: ["ffmpeg/lib/libswscale.a"],
+}
+
+// AOSP's V4L2 encoder component (external/v4l2_codec2, encoder half), on Aurora's apple-ave driver.
+cc_library_static {
+    name: "libv4l2_encoder_inquiline",
+    vendor: true,
+    compile_multilib: "64",
+    defaults: ["libcodec2-hidl-defaults"],
+    srcs: [
+        "v4l2_codec2/common/Common.cpp",
+        "v4l2_codec2/common/EncodeHelpers.cpp",
+        "v4l2_codec2/common/FormatConverter.cpp",
+        "v4l2_codec2/common/Fourcc.cpp",
+        "v4l2_codec2/common/H264.cpp",
+        "v4l2_codec2/common/H264NalParser.cpp",
+        "v4l2_codec2/common/HEVCNalParser.cpp",
+        "v4l2_codec2/common/NalParser.cpp",
+        "v4l2_codec2/common/VideoPixelFormat.cpp",
+        "v4l2_codec2/common/VideoTypes.cpp",
+        "v4l2_codec2/components/EncodeComponent.cpp",
+        "v4l2_codec2/components/EncodeInterface.cpp",
+        "v4l2_codec2/components/VideoEncoder.cpp",
+        "v4l2_codec2/v4l2/V4L2ComponentCommon.cpp",
+        "v4l2_codec2/v4l2/V4L2Device.cpp",
+        "v4l2_codec2/v4l2/V4L2DevicePoller.cpp",
+        "v4l2_codec2/v4l2/V4L2EncodeComponent.cpp",
+        "v4l2_codec2/v4l2/V4L2Encoder.cpp",
+    ],
+    export_include_dirs: [
+        "v4l2_codec2/common/include",
+        "v4l2_codec2/components/include",
+        "v4l2_codec2/v4l2/include",
+    ],
+    header_libs: ["libcodec2_internal"],
+    static_libs: ["libyuv_static"],
+    shared_libs: [
+        "android.hardware.graphics.common@1.0",
+        "libchrome",
+        "libcodec2_soft_common",
+        "libcutils",
+        "liblog",
+        "libsfplugin_ccodec_utils",
+        "libstagefright_bufferqueue_helper",
+        "libstagefright_foundation",
+        "libui",
+        "libutils",
+    ],
+    cflags: ["-Wall", "-Wno-unused-parameter"],
+}
+
+cc_binary {
+    name: "android.hardware.media.c2-service-ffmpeg",
+    relative_install_path: "hw",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "C2FFMPEGBlockFrames.cpp",
+        "C2FFMPEGComponentInterface.cpp",
+        "C2FFMPEGComponentStore.cpp",
+        "C2FFMPEGDrivers.cpp",
+        "C2FFMPEGVideoDecodeComponent.cpp",
+        "C2FFMPEGVideoDecodeInterface.cpp",
+        "ffmpeg_utils/ffmpeg_hwaccel.c",
+        "ffmpeg_utils/ffmpeg_utils.cpp",
+        "main.cpp",
+    ],
+    local_include_dirs: ["ffmpeg_utils", "ffmpeg/include"],
+    static_libs: [
+        "libswscale_inquiline",
+        "libavcodec_inquiline",
+        "libavutil_inquiline",
+        "libv4l2_encoder_inquiline",
+        "libyuv_static",
+    ],
+    ldflags: ["-Wl,-Bsymbolic"],
+    shared_libs: [
+        "android.hardware.graphics.common@1.0",
+        "android.hardware.media.c2-V1-ndk",
+        "libavservices_minijail",
+        "libbase",
+        "libbinder_ndk",
+        "libchrome",
+        "libcodec2_aidl",
+        "libcodec2_hal_common",
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "libcutils",
+        "libdrm",
+        "liblog",
+        "libsfplugin_ccodec_utils",
+        "libstagefright_bufferqueue_helper",
+        "libstagefright_foundation",
+        "libui",
+        "libutils",
+        "libz",
+    ],
+}

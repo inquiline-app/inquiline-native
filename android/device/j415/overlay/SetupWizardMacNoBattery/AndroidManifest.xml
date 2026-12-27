@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only for Macs without a battery (Mac mini, iMac, Mac Studio): setup has no battery to ask to be charged. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.inquiline.overlay.setupwizard.nobattery">
+    <overlay android:targetPackage="com.google.android.desktop.setupwizard"
+             android:isStatic="true" android:priority="10" />
+    <application android:hasCode="false" />
+</manifest>

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
-// inqpart: turns the "Android area" partition that macOS created into named Android
-// partitions, in place (only the GPT changes, no data moves). The installer wrote a layout
-// table ("INQAREA1") at the start of the area. Runs on first boot, before Android's init.
+// inqpart: shows Android its partitions, which all live inside the one "Root" partition that Aurora's
+// installer made. The disk itself is never changed: the layout table the installer wrote at the start of
+// that partition is read, and the kernel is asked (BLKPG, as partx does) to show each part as a partition
+// of its own, numbered from FIRST_PART. Their names reach Android on the command line
+// (androidboot.partition_map, core/inqnative/boot.py), its own way for disks without partition names.
 //
-//   inqpart [--dry-run] DISK      split the area on DISK (block device or image file)
-//   as /inqinit (PID 1)           mount devtmpfs, split /dev/nvme0n1 if needed, exec /init
+//   inqpart DISK                  list what would be shown (block device or image file)
+//   as /inqinit (PID 1)           mount devtmpfs, show the parts of /dev/nvme0n1, exec /init
 //
-// Idempotent: with no area partition left it does nothing. Writes the backup GPT first, then
-// the primary, each with correct CRCs, so an interrupted run still leaves one valid table.
+// Up to 0.2 the disk's partition table was divided instead. Such a disk has nothing to show here and works on.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -17,14 +18,24 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/blkpg.h>
 #include <linux/fs.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #endif
 
-static const uint8_t AREA_TYPE[16] = { // B6FA30DA-92D2-4A9A-96F1-871EC6486200 (mixed endian)
+#define FIRST_PART 101      // above any number a disk's own table uses here; the same in boot.py
+#define MAX_PARTS 64
+
+static const uint8_t AREA_TYPE[16] = { // B6FA30DA-92D2-4A9A-96F1-871EC6486200 (mixed endian): installed by 0.2
   0xDA,0x30,0xFA,0xB6, 0xD2,0x92, 0x9A,0x4A, 0x96,0xF1, 0x87,0x1E,0xC6,0x48,0x62,0x00 };
+
+// Aurora's installer makes the area its "Root" partition (type Linux). It starts with one 4 KiB block
+// that installer wrote and may check again ("INQROOT1"); the layout table follows it.
+static const uint8_t LINUX_TYPE[16] = { // 0FC63DAF-8483-4772-8E79-3D69D8477DE4
+  0xAF,0x3D,0xC6,0x0F, 0x83,0x84, 0x72,0x47, 0x8E,0x79, 0x3D,0x69,0xD8,0x47,0x7D,0xE4 };
+#define ROOT_BLOCK 4096
 
 static uint32_t crc32(const uint8_t *p, size_t n) {
   uint32_t c = 0xFFFFFFFF;
@@ -33,8 +44,6 @@ static uint32_t crc32(const uint8_t *p, size_t n) {
 }
 static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
-static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = v >> (8 * i); }
-static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = v >> (8 * i); }
 
 static int rw(int fd, void *buf, size_t n, uint64_t off, int wr) {
   size_t done = 0;
@@ -53,69 +62,71 @@ static int fail(const char *m) {
   return 1;
 }
 
-static void random_guid(uint8_t *g) {
-  int fd = open("/dev/urandom", O_RDONLY);
-  if (fd < 0 || read(fd, g, 16) != 16) { for (int i = 0; i < 16; i++) g[i] = rand(); }
-  if (fd >= 0) close(fd);
-  g[7] = (g[7] & 0x0F) | 0x40; g[8] = (g[8] & 0x3F) | 0x80;   // version 4
-}
+struct part { char name[37]; uint64_t off, size; };
+struct layout { int slot, last; int n; struct part p[MAX_PARTS]; };   // slot: Root's own number, last: the table's highest
 
-int split(const char *path, int dry) {
-  int fd = open(path, dry ? O_RDONLY : O_RDWR);
-  if (fd < 0) return fail("cannot open disk");
-  uint8_t hdr[4096]; uint32_t ss = 0;
+// 0: found, 1: this disk has no such partition, -1: something is wrong with it
+static int read_layout(int fd, struct layout *l) {
+  uint8_t hdr[4096]; uint32_t ss = 0; int ret = -1;
+  l->slot = l->last = l->n = 0;
   for (uint32_t s = 512; s <= 4096; s *= 8) {           // 512-byte (images) or 4K (Apple NVMe) sectors
     if (rw(fd, hdr, 512, s, 0) == 0 && !memcmp(hdr, "EFI PART", 8)) { ss = s; break; }
   }
-  if (!ss) return fail("no GPT");
-  rw(fd, hdr, ss, ss, 0);
+  if (!ss || rw(fd, hdr, ss, ss, 0)) { fail("no GPT"); return -1; }
   uint32_t hsize = le32(hdr + 12), n = le32(hdr + 80), es = le32(hdr + 84);
-  uint64_t elba = le64(hdr + 72), alt = le64(hdr + 32);
-  if (es != 128 || n > 1024 || hsize > ss) return fail("unexpected GPT geometry");
-  uint8_t h2[4096]; memcpy(h2, hdr, ss); put32(h2 + 16, 0);
-  if (crc32(h2, hsize) != le32(hdr + 16)) return fail("GPT header CRC");
-  size_t elen = (size_t)n * es; uint8_t *ent = malloc(elen);
-  if (!ent || rw(fd, ent, elen, elba * ss, 0) || crc32(ent, elen) != le32(hdr + 88)) return fail("GPT entries CRC");
-  int area = -1;
-  for (uint32_t i = 0; i < n; i++) if (!memcmp(ent + i * es, AREA_TYPE, 16)) { if (area >= 0) return fail("two areas"); area = i; }
-  if (area < 0) { printf("inqpart: nothing to do\n"); free(ent); close(fd); return 0; }
-  uint64_t a0 = le64(ent + area * es + 32), a1 = le64(ent + area * es + 40);
-  uint8_t *lay = malloc(1 << 20);
-  if (rw(fd, lay, 1 << 20, a0 * ss, 0) || memcmp(lay, "INQAREA1", 8)) return fail("no layout table in area");
-  uint32_t cnt = le32(lay + 8);
-  if (cnt == 0 || cnt > 64 || crc32(lay + 16, cnt * 68) != le32(lay + 12)) return fail("layout table CRC");
-  uint8_t *ne = malloc(elen); memcpy(ne, ent, elen);
-  memset(ne + area * es, 0, es);
-  uint32_t slot = 0;
-  for (uint32_t k = 0; k < cnt; k++) {
-    const uint8_t *L = lay + 16 + k * 68;
-    uint64_t off = le64(L + 52), size = le64(L + 60);
-    if (off % ss || size % ss || off + size > (a1 - a0 + 1) * ss) return fail("layout entry outside area");
-    if (k == 0) slot = area; else { while (slot < n && (memcmp(ne + slot * es, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) || (uint32_t)slot == (uint32_t)area)) slot++; if (slot >= n) return fail("GPT full"); }
-    uint8_t *e = ne + slot * es; memset(e, 0, es);
-    memcpy(e, L + 36, 16); random_guid(e + 16);
-    put64(e + 32, a0 + off / ss); put64(e + 40, a0 + (off + size) / ss - 1);
-    char name[37] = {0}; memcpy(name, L, 36);
-    for (int c = 0; name[c] && c < 36; c++) e[56 + 2 * c] = name[c];
-    printf("inqpart: %-24s slot %3u  LBA %llu-%llu\n", name, slot + 1, (unsigned long long)(a0 + off / ss), (unsigned long long)(a0 + (off + size) / ss - 1));
-    if (k == 0) slot = 0;
+  uint64_t elba = le64(hdr + 72);
+  if (es != 128 || n > 1024 || hsize > ss || hsize < 92) { fail("unexpected GPT geometry"); return -1; }
+  uint32_t want = le32(hdr + 16); memset(hdr + 16, 0, 4);
+  if (crc32(hdr, hsize) != want) { fail("GPT header CRC"); return -1; }
+  size_t elen = (size_t)n * es; uint8_t *ent = malloc(elen), *lay = malloc(1 << 20);
+  uint64_t base = 0, size = 0; uint32_t table = 0;
+  if (!ent || !lay || rw(fd, ent, elen, elba * ss, 0) || crc32(ent, elen) != le32(hdr + 88)) { fail("GPT entries CRC"); goto out; }
+  for (uint32_t i = 0; i < n; i++) {
+    const uint8_t *e = ent + i * es; uint8_t first[4096]; uint32_t at = 0;
+    uint64_t a = le64(e + 32), z = le64(e + 40);
+    if (z < a || !memcmp(e, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16)) continue;
+    l->last = i + 1;
+    if (!memcmp(e, LINUX_TYPE, 16)) {
+      if (rw(fd, first, sizeof first, a * ss, 0) || memcmp(first, "INQROOT1", 8)) continue;
+      at = ROOT_BLOCK;
+    } else if (memcmp(e, AREA_TYPE, 16)) continue;
+    if (l->slot) { fail("two areas"); goto out; }
+    l->slot = i + 1; table = at; base = a * ss; size = (z - a + 1) * ss;
   }
-  if (dry) { printf("inqpart: dry run, nothing written\n"); return 0; }
-  uint32_t ecrc = crc32(ne, elen);
-  uint8_t bh[4096];
-  if (rw(fd, bh, ss, alt * ss, 0) || memcmp(bh, "EFI PART", 8)) return fail("no backup GPT");
-  uint64_t belba = le64(bh + 72);
-  put32(bh + 88, ecrc); put32(bh + 16, 0); put32(bh + 16, crc32(bh, hsize));
-  put32(hdr + 88, ecrc); put32(hdr + 16, 0); put32(hdr + 16, crc32(hdr, hsize));
-  if (rw(fd, ne, elen, belba * ss, 1) || rw(fd, bh, ss, alt * ss, 1) ||
-      rw(fd, ne, elen, elba * ss, 1) || rw(fd, hdr, ss, ss, 1)) return fail("write failed");
-  fsync(fd);
+  if (!l->slot) { ret = 1; goto out; }
+  if (size < (1 << 20) || rw(fd, lay, (1 << 20) - table, base + table, 0) || memcmp(lay, "INQAREA1", 8)) { fail("no layout table in area"); goto out; }
+  uint32_t cnt = le32(lay + 8);
+  if (cnt == 0 || cnt > MAX_PARTS || crc32(lay + 16, cnt * 68) != le32(lay + 12)) { fail("layout table CRC"); goto out; }
+  uint64_t end = 1 << 20;                              // the table's own block belongs to no part
+  for (uint32_t k = 0; k < cnt; k++) {
+    const uint8_t *L = lay + 16 + k * 68; struct part *p = &l->p[k];
+    p->off = le64(L + 52); p->size = le64(L + 60);
+    if (p->off % ss || p->size % ss || !p->size || p->off < end || p->off > size || p->size > size - p->off) { fail("layout entry outside area"); goto out; }
+    end = p->off + p->size; p->off += base;
+    memcpy(p->name, L, 36); p->name[36] = 0;
+  }
+  l->n = cnt; ret = 0;
+out:
+  free(ent); free(lay); return ret;
+}
+
 #ifdef __linux__
-  if (ioctl(fd, BLKRRPART) && errno != ENOTTY) perror("inqpart: BLKRRPART");
-#endif
-  close(fd); printf("inqpart: split %u partitions\n", cnt);
+static int blkpg(int fd, int op, int number, uint64_t start, uint64_t length) {
+  struct blkpg_partition p = { .start = start, .length = length, .pno = number };
+  struct blkpg_ioctl_arg a = { .op = op, .datalen = sizeof p, .data = &p };
+  return ioctl(fd, BLKPG, &a);
+}
+
+// Root itself disappears from this start's view (not from the disk): two partitions may not overlap.
+static int show(int fd, const char *disk, const struct layout *l) {
+  char node[64]; snprintf(node, sizeof node, "%sp%d", disk, l->last);
+  for (int i = 0; i < 1500 && access(node, F_OK); i++) usleep(20000);     // the kernel has read the disk's own table
+  if (blkpg(fd, BLKPG_DEL_PARTITION, l->slot, 0, 0)) return fail("cannot replace the Root partition");
+  for (int k = 0; k < l->n; k++)
+    if (blkpg(fd, BLKPG_ADD_PARTITION, FIRST_PART + k, l->p[k].off, l->p[k].size)) return fail(l->p[k].name);
   return 0;
 }
+#endif
 
 #ifdef __linux__
 // Boot log: kernel messages are copied, as they come, into "recovery_a", a partition Google's image
@@ -125,7 +136,9 @@ int split(const char *path, int dry) {
 #define LOG_LEN (16u << 20)
 #define LOG_SLOTS 2
 
-static uint64_t log_start(int fd) {                    // byte offset of recovery_a on the disk, 0: none
+static uint64_t log_start(int fd, const struct layout *l) {   // byte offset of recovery_a on the disk, 0: none
+  for (int k = 0; k < l->n; k++)
+    if (!strcmp(l->p[k].name, "recovery_a")) return l->p[k].size >= (uint64_t)LOG_SLOTS * LOG_LEN ? l->p[k].off : 0;
   uint8_t hdr[4096]; uint32_t ss = 0;
   for (uint32_t s = 512; s <= 4096; s *= 8)
     if (rw(fd, hdr, 512, s, 0) == 0 && !memcmp(hdr, "EFI PART", 8)) { ss = s; break; }
@@ -148,9 +161,24 @@ static void klog(const char *m) {
   int k = open("/dev/kmsg", O_WRONLY); if (k >= 0) { dprintf(k, "<3>inqinit: %s\n", m); close(k); }
 }
 
-static void start_logger(void) {
+// A Mac without a battery always runs from the wall, and Aurora does not bring every such Mac back from sleep yet
+// (aurora-silicon/linux#6674, #6679). So the desktops stay awake, with only the screen going off: a kernel wakelock,
+// Android's own way to say "not now", which stays until the Mac is switched off. The device tree tells what is one.
+static void stay_awake(void) {
+  char kind[32] = {0}; int f, w = -1;
+  mkdir("/sys", 0755);
+  if (mount("sysfs", "/sys", "sysfs", 0, NULL)) { klog("no sysfs"); return; }
+  if ((f = open("/sys/firmware/devicetree/base/chassis-type", O_RDONLY)) >= 0) { if (read(f, kind, sizeof kind - 1) < 0) kind[0] = 0; close(f); }
+  if (!strcmp(kind, "desktop") || !strcmp(kind, "all-in-one") || !strcmp(kind, "server")) {
+    if ((f = open("/sys/power/wake_lock", O_WRONLY)) >= 0) { w = write(f, "mains", 5); close(f); }
+    klog(w == 5 ? "no battery: stays awake" : "cannot stay awake");
+  }
+  umount2("/sys", MNT_DETACH);
+}
+
+static void start_logger(const struct layout *l) {
   int disk = open("/dev/nvme0n1", O_RDWR | O_DSYNC), km = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
-  uint64_t a = disk >= 0 ? log_start(disk) : 0;
+  uint64_t a = disk >= 0 ? log_start(disk, l) : 0;
   if (!a || km < 0) { klog("boot log: no place to write"); return; }
   if (fork() != 0) { close(disk); close(km); return; }
   unsigned long last = 0; int slot = 0;                // overwrite the older of the two
@@ -188,19 +216,27 @@ int main(int argc, char **argv) {
     mkdir("/dev", 0755);
     int m = mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     int i = 0;
-    for (; i < 300 && access("/dev/nvme0n1", F_OK); i++) usleep(100000);   // up to 30 s
-    char msg[96]; snprintf(msg, sizeof msg, "nvme0n1 %s after %d ms", access("/dev/nvme0n1", F_OK) ? "MISSING" : "found", i * 100);
+    for (; i < 1500 && access("/dev/nvme0n1", F_OK); i++) usleep(20000);   // up to 30 s
+    char msg[96]; snprintf(msg, sizeof msg, "nvme0n1 %s after %d ms", access("/dev/nvme0n1", F_OK) ? "MISSING" : "found", i * 20);
     klog(msg);
-    int r = split("/dev/nvme0n1", 0);
-    snprintf(msg, sizeof msg, "split returned %d", r); klog(msg);
-    start_logger();
+    static struct layout l;
+    int fd = open("/dev/nvme0n1", O_RDONLY), r = fd < 0 ? -1 : read_layout(fd, &l);
+    if (r == 0) r = show(fd, "/dev/nvme0n1", &l);
+    if (fd >= 0) close(fd);
+    snprintf(msg, sizeof msg, "%d parts shown, result %d", l.n, r); klog(msg);
+    start_logger(&l);
+    stay_awake();
     if (m == 0) umount2("/dev", MNT_DETACH);
     execv("/init", argv);
     klog("exec /init failed");
     return 127;
   }
 #endif
-  int dry = argc > 2 && !strcmp(argv[1], "--dry-run");
-  if (argc < 2 || (dry && argc < 3)) { fprintf(stderr, "usage: inqpart [--dry-run] DISK\n"); return 2; }
-  return split(argv[dry ? 2 : 1], dry);
+  if (argc != 2) { fprintf(stderr, "usage: inqpart DISK\n"); return 2; }
+  static struct layout l; int fd = open(argv[1], O_RDONLY);
+  if (fd < 0) return fail("cannot open disk");
+  int r = read_layout(fd, &l); close(fd);
+  if (r == 1) printf("inqpart: nothing to show\n");
+  for (int k = 0; k < l.n; k++) printf("%d %s %llu %llu\n", FIRST_PART + k, l.p[k].name, (unsigned long long)l.p[k].off, (unsigned long long)l.p[k].size);
+  return r < 0;
 }

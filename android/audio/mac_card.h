@@ -12,10 +12,28 @@
 #define MAC_CARD_DRIVER "macaudio"
 #define MAC_MICS_DRIVER "aop_audio"
 
+/* The names the driver gives its outputs. One card has both, or, on newer chips, each has a card of its own
+ * from the same driver: a card is known by the output it has. */
+#define MAC_JACK "Primary"
+#define MAC_SPEAKERS "Secondary"
+
+/* The connected screen's sound (HDMI or DisplayPort). The kernel gives every screen output a card of its own and
+ * says on it whether a screen that plays sound is there: 33 is the first card that says so. */
+#define MAC_SCREEN_CARD 33
+#define MAC_SCREEN_DRIVER "apple_dcp"
+#define MAC_SCREEN_JACK "HDMI/DP Jack"
+
 /* The number of the card with this driver now, or -1. */
 int mac_card_find(const char *driver);
 
-/* card, or for MAC_CARD the real card's number (MAC_CARD itself when it is not there). */
+/* The same, and with this output. */
+int mac_card_find_output(const char *driver, const char *output);
+
+/* The number of the card whose screen is connected now, or -1. */
+int mac_card_find_screen(void);
+
+/* card, or for MAC_CARD the number of the card with the jack (MAC_CARD itself when it is not there). The speakers
+ * are opened by their plugin (libmacspk), which finds their card. For MAC_SCREEN_CARD the connected screen's. */
 unsigned int mac_card_real(unsigned int card);
 
 #endif

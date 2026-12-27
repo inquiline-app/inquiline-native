@@ -13,9 +13,3 @@ GOOGLEBOOK = {
                      "sha256": "2b74b3ca2506e784da366d4a29cd71212205046c98b88c2d3705ee77f4abcfd0"},
     "terms_url": "https://policies.google.com/terms",
 }
-CUTTLEFISH = {
-    "build": "16373615",
-    "zip": "aosp_cf_arm64_only_phone-img-16373615.zip",
-    "page": "https://ci.android.com/builds/submitted/16373615/aosp_cf_arm64_only_phone-userdebug/latest/aosp_cf_arm64_only_phone-img-16373615.zip",
-    "zip_sha256": "051caf8072ba9fb417e05999de2984752e44e13ce70b6c49c669f0a73db85c18",
-}

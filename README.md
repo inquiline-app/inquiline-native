@@ -7,7 +7,7 @@
 <p align="center"><b>Google's own desktop Android 17, native on Mac.</b><br>Installed next to macOS. Not a custom ROM, not a virtual machine.</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Mac-MacBook%20Air%2015%E2%80%B3%20M2%20%7C%2013%E2%80%B3%20M1-lightgrey" alt="MacBook Air: 15-inch with M2, 13-inch with M1">
+  <img src="https://img.shields.io/badge/Mac-M1%20to%20M6-lightgrey" alt="Macs with M1 to M6">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
@@ -29,8 +29,7 @@ If you want Android apps in windows on your Mac desktop, that's [Inquiline](http
 
 Installing changes your Mac's disk. Please read this first.
 
-- **Two Macs are supported:** the 15-inch MacBook Air with M2 (2023) and the 13-inch MacBook Air with M1 (2020). The app won't install on any other Mac.
-- **On the M1, one USB-C port only charges.** While Android runs, use the port closest to the hinge for everything else.
+- **Which Macs.** Macs with M1 to M6 and the MacBook Neo. See [Macs](#macs) for the ones we have run it on and the few that can't be installed yet.
 - **Back up your Mac.** Installing makes macOS's part of the disk smaller. Your files stay, but have a backup before you change a disk.
 - **You choose the size once.** Android gets at least 32 GB, and the size can't be changed later without installing again.
 - **Android's screen lock is weaker than your Mac's.** It isn't backed by a security chip here. Android's data is encrypted, but don't rely on it for sensitive accounts.
@@ -39,75 +38,61 @@ Installing changes your Mac's disk. Please read this first.
 
 ## Install
 
-You need macOS 14 or later, an administrator's password, and an internet connection. About 8 GB is downloaded.
+You need macOS 15 or later, an administrator's password, and an internet connection. About 8 GB is downloaded.
 
 ### On macOS
 
 **1. Get the app.** Download the disk image from [Releases](https://github.com/inquiline-app/inquiline-native/releases), drag **Inquiline Native** onto the Applications folder, and open it.
 
-**2. Choose Install.** Android is downloaded from Google, and this Mac's startup files from Apple.
+**2. Choose Install.** The app checks your Mac and downloads its startup files from Apple. Nothing on the disk changes yet.
 
 <p align="center"><img src="docs/images/install/1-install.png" width="480" alt="The Inquiline Native window: “Android is not installed”, with an Install button"></p>
 
-**3. Share the disk.** Drag the slider to choose how much space Android gets, choose **Install…**, and enter your Mac password. Keep the Mac on and plugged in.
+**3. Share the disk.** Drag the slider to choose how much space Android gets, choose **Install…**, and enter your Mac password.
 
-<p align="center"><img src="docs/images/install/2-share-disk.png" width="480" alt="Both downloads are done; a slider shares the disk between macOS, 430 GB, and Android, 64 GB"></p>
+<p align="center"><img src="docs/images/install/2-share-disk.png" width="480" alt="A slider shares the disk between macOS, 857 GB, and Android, 137 GB, above the list of steps"></p>
 
-**4. Shut down.** When the app shows **Finish in Startup Options**, choose **Shut Down…** and wait 10 seconds after the screen goes dark. A restart doesn't work for this step.
+**4. Wait for the steps to finish.** Android is downloaded from Google and written to its part of the disk. Keep the Mac on and plugged in. It may stop responding for up to a minute while macOS makes room; that's normal.
 
-<p align="center"><img src="docs/images/install/3-shut-down.png" width="480" alt="The “Finish in Startup Options” steps, with a Shut Down button"></p>
+<p align="center"><img src="docs/images/install/3-installing.png" width="480" alt="The list of steps, with a check mark at each finished one"></p>
 
-### In Startup Options and Recovery
+**5. Shut down.** When the app shows **Finish in Startup Options**, choose **Shut Down…** and wait 10 seconds after the screen goes dark. A restart doesn't work for this step.
 
-You do this part once. Apple lets a new system start only after the Mac's owner has allowed it there. The pictures in this part are drawings, so your screen looks a little different. Keep this page open on your phone.
+<p align="center"><img src="docs/images/install/4-shut-down.png" width="480" alt="The “Finish in Startup Options” steps, with a Shut Down button"></p>
 
-**5. Hold the power button.** Press it once and keep holding, without letting go, until “Loading startup options” appears.
+### In Startup Options
 
-<p align="center"><img src="docs/images/install/4-hold-power.png" width="480" alt="Drawing: the power button at the top right of the keyboard; press and hold it"></p>
+You do this part once. Apple lets a new system start only after the Mac's owner has allowed it there. Do it right away, because the Mac doesn't start macOS by itself until it's finished. Some pictures here are drawings, so your screen may look a little different. Keep this page open on your phone.
 
-**6. Choose InquilineOS,** then **Continue**.
+**6. Hold the power button.** Press it once and keep holding, without letting go, until “Loading startup options” appears.
 
-<p align="center"><img src="docs/images/install/5-startup-options.png" width="480" alt="Drawing: Macintosh HD, InquilineOS and Options, with InquilineOS chosen"></p>
+<p align="center"><img src="docs/images/install/5-hold-power.png" width="480" alt="Drawing: the power button at the top right of the keyboard; press and hold it"></p>
 
-**7. Sign in.** Choose your Mac account if you're asked, and enter its password.
+**7. Choose Inquiline Native,** then **Continue**. If you're asked to sign in, choose your Mac account and enter its password.
 
-<p align="center"><img src="docs/images/install/5b-sign-in.png" width="480" alt="Drawing: your Mac account with a password field"></p>
+<p align="center"><img src="docs/images/install/6-startup-options.png" width="480" alt="Drawing: Macintosh HD, Inquiline Native and Options, with Inquiline Native chosen"></p>
 
-**8. Enter your password.** A Terminal window opens. Press Return, then type your Mac password and press Return. Nothing appears while you type a password; that's normal.
+**8. Allow Android to start.** Our window opens. Choose **Continue**.
 
-<p align="center"><img src="docs/images/install/6a-recovery-password.png" width="560" alt="Drawing: the Terminal window explains the security change, then asks for your password"></p>
+<p align="center"><img src="docs/images/install/7-allow.png" width="480" alt="The window “Allow Android to start”, with a Continue button"></p>
 
-**9. Confirm with y.** The window fills with a warning from Apple's own tool and a long list of settings. That's expected, and it's about Android's startup volume, not about your macOS. When it asks if you're sure, type **y** and press Return.
+**9. Enter your Mac password,** and choose **Install**.
 
-<p align="center"><img src="docs/images/install/6b-recovery-confirm.png" width="560" alt="Drawing: the question “Are you sure you want to do this?”, answered with y"></p>
+<p align="center"><img src="docs/images/install/8-password.png" width="480" alt="A password field, with Cancel and Install buttons"></p>
 
-**10. Enter your name and password once more.** For **Username**, type your account name exactly as step 8 showed it, after “Password for”. Then enter the same password.
+**10. Restart.** At **Android is ready**, choose **Restart**. Android opens, and its first-time setup starts. That's it.
 
-<p align="center"><img src="docs/images/install/6c-recovery-account.png" width="560" alt="Drawing: the window asks for a username and a password"></p>
-
-**11. Finish.** At “Installation complete!”, press Return. The Mac shuts down.
-
-<p align="center"><img src="docs/images/install/6d-recovery-done.png" width="560" alt="Drawing: the window says “Installation complete!”"></p>
-
-If the Mac starts by itself (this can happen with a monitor or a USB-C hub connected), or keeps restarting, nothing is broken and you don't have to install again: Android's startup volume isn't finished yet, so it can't start on its own. Hold the power button for 10 seconds until the Mac is off, then go on with step 5.
-
-If the text window says that the Mac did not start in the right mode, press Return, let it shut down, and repeat steps 5 to 8. The button has to be held in one go.
-
-### Start Android
-
-**12. Turn the Mac on.** It starts macOS as before. Open the app and choose **Restart to Android…**.
-
-<p align="center"><img src="docs/images/install/7-restart.png" width="480" alt="The app shows “Android 17”, with a Restart to Android button"></p>
-
-Android's desktop comes up, and its first-time setup starts. That's it.
+<p align="center"><img src="docs/images/install/9-ready.png" width="480" alt="The window “Android is ready”, with a Restart button"></p>
 
 <p align="center"><img src="docs/images/android-on-mac.png" width="560" alt="Android 17's desktop running on a MacBook Air: wallpaper, a calendar widget, app folders and the taskbar"></p>
 
-The downloads are deleted once Android is installed. Updates don't need them: what they use stays in Android's part of the disk.
+If you see “macOS needs to be reinstalled”, **don't reinstall anything**. Your macOS is fine, and only this part isn't finished yet. Hold the power button until the Mac is off, wait 10 seconds, and go on with step 6.
 
 ## Use
 
-- **To open Android,** once it is finished in Startup Options, choose **Restart to Android…** in the app. This is for one start only: the one after that opens macOS again. Or hold the power button while the Mac starts, and choose **InquilineOS**.
+- **To open Android,** choose **Restart to Android…** in the app. This is for one start only: the one after that opens macOS again. Or hold the power button while the Mac starts, and choose **Inquiline Native** (**InquilineOS** if you first installed version 0.1 or 0.2).
+
+  <p align="center"><img src="docs/images/install/10-restart.png" width="480" alt="The app shows “Android 17”, with a Restart to Android button"></p>
 - **To go back to macOS,** shut Android down and press the power button.
 - **To update,** open the app. New versions of the app carry new Mac drivers for Android, and **Update…** writes them. Your Android apps and data stay.
 - **To remove it,** choose **Remove…** in the app. Android and all its data are deleted, and the space goes back to macOS. Never remove it any other way: see [Remove Android](#remove-android).
@@ -127,16 +112,29 @@ The downloads are deleted once Android is installed. Updates don't need them: wh
 | Graphics | Works on the Mac's GPU, with Vulkan and OpenGL ES |
 | Keyboard, its backlight, trackpad | Works |
 | Wi-Fi, Bluetooth | Works |
-| Bluetooth headphones | Sound works; their microphone doesn't yet, so the Mac's own is used |
-| Speakers, headphone jack, microphone | Works |
-| Battery level, charge limit | Works |
+| Bluetooth headphones | Work, with better codecs where the headphones have them |
+| Speakers, headphone jack, microphone | Works. The speakers stay silent on [some desktop Macs](#macs) |
+| Wired network | Works |
+| Battery level, charge limit | Works on MacBooks |
 | Automatic brightness | Works |
 | Touch ID | Can't work: Apple keeps it for macOS |
-| Video | Decoded by the processor, not by the video hardware |
+| Video | Played by the Mac's video hardware (H.264, HEVC, VP9) |
+| Screen recording | Uses the Mac's own encoder |
 | Camera | Works |
-| External displays | Work over USB-C, one at a time, without sound. M2: either port. M1: the port closest to the hinge |
+| External displays | Work, with sound, one at a time |
 
 Found a problem? Please [open an issue](https://github.com/inquiline-app/inquiline-native/issues).
+
+## Macs
+
+| | |
+|---|---|
+| Run by us | MacBook Air 15″ (M2), Mac mini (M4). The MacBook Air 13″ (M1) ran 0.2 |
+| Simulated only | The other Macs with M1 to M6, and the MacBook Neo. Every installation step passes with their hardware description, but nobody has started one yet |
+| Can't be installed yet | MacBook Pro 14″ (M6), iMac (M6) |
+| Speakers stay silent for now | iMac (M1, M3, M4), Mac mini (M4 Pro, M5 Pro), Mac Pro (M2 Ultra). Headphones and connected screens work |
+
+If you run it on a Mac from the second row, please [tell us how it went](https://github.com/inquiline-app/inquiline-native/issues).
 
 ## Privacy
 
@@ -146,8 +144,9 @@ Inquiline Native collects nothing and has no account. The app connects to Google
 
 - Google's Android image is written as it is, except for one partition, `vendor`, which holds the hardware drivers. The app rebuilds it on your Mac from Google's original and our drivers.
 - Android and some apps may call the computer a Dell XPS Googlebook. That's the laptop Google made this image for, and we leave its identity as it is.
-- The Mac starts Android through [m1n1](https://github.com/AsahiLinux/m1n1) and [U-Boot](https://github.com/AsahiLinux/u-boot), on the [Asahi Linux](https://asahilinux.org) kernel with a few additions.
-- Graphics are [Mesa](https://mesa3d.org)'s Asahi and Honeykrisp drivers.
+- The Mac starts Android through Aura and U-Boot, on the kernel of [Aurora Silicon](https://github.com/aurora-silicon) with a few additions.
+- Graphics are Aurora Silicon's drivers for [Mesa](https://mesa3d.org).
+- Installing and removing is done by Aurora Silicon's installer, behind our own window.
 - macOS stays the default system. Apple's own security settings for macOS aren't changed; the lower setting applies to Android's startup volume only.
 
 **No file of Google's or Apple's is in this app or repository.** Your Mac downloads them from Google and Apple, and Wi-Fi, Bluetooth and trackpad firmware come from Apple's files for your own Mac.
@@ -158,15 +157,15 @@ Inquiline Native collects nothing and has no account. The app connects to Google
 |---|---|
 | [`app`](app) | The Mac app |
 | [`installer`](installer) | The install engine, and the scripts that rebuild `vendor` |
-| [`kernel`](kernel) | Our changes to the Asahi kernel, and its configuration |
-| [`boot`](boot) | Our changes to m1n1 and U-Boot, and Android's first program |
+| [`kernel`](kernel) | Our changes to Aurora Silicon's kernel, and its configuration |
+| [`boot`](boot) | How the startup file is put together, and Android's first program |
 | [`android`](android) | Drivers and services for Android: audio, Bluetooth, camera, sensors, charging, graphics |
 
 The build scripts are the ones we use, and they expect our folder layout. The complete source of the GPL parts is attached to every release as `sources`; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## Thanks
 
-This stands on the work of [Asahi Linux](https://asahilinux.org), whose people brought Linux to Apple silicon, and of [gbos-vm](https://github.com/skylartaylor/gbos-vm) by Skylar Taylor-Barrick, which first ran this Android on a Mac in a virtual machine. Neither is affiliated with this project; please don't report its problems to them.
+This stands on the work of [Aurora Silicon](https://github.com/aurora-silicon), whose kernel, startup loader, graphics driver and installer we use, of [Asahi Linux](https://asahilinux.org), whose people brought Linux to Apple silicon, and of [gbos-vm](https://github.com/skylartaylor/gbos-vm) by Skylar Taylor-Barrick, which first ran this Android on a Mac in a virtual machine. None of them is affiliated with this project; please don't report its problems to them.
 
 ## Support Inquiline Native
 

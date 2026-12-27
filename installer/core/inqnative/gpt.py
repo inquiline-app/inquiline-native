@@ -39,32 +39,3 @@ def parse(read, sector=512):
         first, last = struct.unpack_from("<QQ", e, 32)
         parts.append(Part(i + 1, e[56:128].decode("utf-16le").rstrip("\0"), _guid(e[:16]), _guid(e[16:32]), first, last))
     return {"backup_lba": struct.unpack_from("<Q", h, 32)[0], "entries_lba": lba, "count": n, "entry_size": es}, parts
-
-def set_names(path, names, sector=512):
-    """Rewrite partition names {index: name} in both GPT copies of a disk image or raw device
-    that is NOT in use. (On a live Mac disk the boot loader does this; see esp.py.)"""
-    with open(path, "r+b", buffering=0) as f:
-        def read(o, n):
-            f.seek(o); return f.read(n)
-        hdr, _ = parse(read, sector)
-        h = bytearray(read(sector, sector)); hs = struct.unpack_from("<I", h, 12)[0]
-        lba, n, es = hdr["entries_lba"], hdr["count"], hdr["entry_size"]
-        ents = bytearray(read(lba * sector, n * es))
-        for idx, name in names.items():
-            e = (idx - 1) * es
-            if not any(ents[e:e + 16]):
-                raise ValueError(f"partition {idx} does not exist")
-            raw = name.encode("utf-16le")
-            if len(raw) > 72:
-                raise ValueError(f"name too long: {name}")
-            ents[e + 56:e + 128] = raw + bytes(72 - len(raw))
-        crc = zlib.crc32(ents)
-        def fix(hd):
-            struct.pack_into("<I", hd, 88, crc); struct.pack_into("<I", hd, 16, 0)
-            struct.pack_into("<I", hd, 16, zlib.crc32(bytes(hd[:hs]))); return hd
-        bh = bytearray(read(hdr["backup_lba"] * sector, sector))
-        blba = struct.unpack_from("<Q", bh, 72)[0]
-        for o, b in [(lba * sector, ents), (blba * sector, ents),
-                     (sector, fix(h)), (hdr["backup_lba"] * sector, fix(bh))]:
-            f.seek(o); f.write(bytes(b))
-        # raw devices want whole-sector writes; the header sector is written whole above.

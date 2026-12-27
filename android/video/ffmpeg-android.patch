@@ -1,0 +1,484 @@
+diff --git a/configure b/configure
+index ec850b1..292c2d0 100755
+--- a/configure
++++ b/configure
+@@ -3402,8 +3402,8 @@ dxva2_deps="dxva2api_h DXVA2_ConfigPictureDecode ole32 user32"
+ ffnvcodec_deps_any="libdl LoadLibrary"
+ mediacodec_deps="android mediandk pthreads"
+ nvdec_deps="ffnvcodec"
+-v4l2_request_deps="linux_media_h v4l2_timeval_to_ns v4l2_m2m_hold_capture_buf libdrm libudev"
+-v4l2_request_suggest="libdrm libudev"
++v4l2_request_deps="linux_media_h v4l2_timeval_to_ns v4l2_m2m_hold_capture_buf libdrm"
++v4l2_request_suggest="libdrm"
+ vaapi_x11_deps="xlib_x11"
+ videotoolbox_hwaccel_deps="videotoolbox pthreads"
+ videotoolbox_hwaccel_extralibs="-framework QuartzCore"
+diff --git a/libavcodec/v4l2_request.c b/libavcodec/v4l2_request.c
+index 36eec85..8650ee5 100644
+--- a/libavcodec/v4l2_request.c
++++ b/libavcodec/v4l2_request.c
+@@ -24,6 +24,7 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#include "libavutil/hwcontext_drm.h"
+ #include "libavutil/hwcontext_v4l2request_internal.h"
+ #include "libavutil/mem.h"
+ #include "decode.h"
+@@ -134,6 +135,8 @@ static int v4l2_request_queue_buffer(V4L2RequestContext *ctx,
+ 
+     if (V4L2_TYPE_IS_MULTIPLANAR(buffer->type)) {
+         planes[0].bytesused = buffer->bytesused;
++        if (buffer->memory == V4L2_MEMORY_DMABUF)
++            planes[0].m.fd = buffer->m.fd;
+         buffer->bytesused = 0;
+         buffer->length = FF_ARRAY_ELEMS(planes);
+         buffer->m.planes = planes;
+@@ -147,7 +150,7 @@ static int v4l2_request_queue_buffer(V4L2RequestContext *ctx,
+     if (V4L2_TYPE_IS_OUTPUT(buffer->type))
+         ctx->queued_output |= 1 << buffer->index;
+     else
+-        ctx->queued_capture |= 1 << buffer->index;
++        ctx->queued_capture |= 1ULL << buffer->index;
+ 
+     return 0;
+ }
+@@ -160,6 +163,10 @@ static int v4l2_request_queue_capture_buffer(V4L2RequestContext *ctx,
+         .type = ctx->fctxi->capture.format.type,
+         .memory = V4L2_MEMORY_MMAP,
+     };
++    if (ctx->nb_dmabuf_capture) {
++        buffer.memory = V4L2_MEMORY_DMABUF;
++        buffer.m.fd = ctx->capture_fd;
++    }
+     return v4l2_request_queue_buffer(ctx, &buffer);
+ }
+ 
+@@ -185,7 +192,8 @@ static int v4l2_request_dequeue_buffer(V4L2RequestContext *ctx,
+     struct v4l2_plane planes[V4L2_PLANES_MAX] = {};
+     struct v4l2_buffer buffer = {
+         .type = type,
+-        .memory = V4L2_MEMORY_MMAP,
++        .memory = ctx->nb_dmabuf_capture && !V4L2_TYPE_IS_OUTPUT(type) ?
++                  V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP,
+     };
+ 
+     if (V4L2_TYPE_IS_MULTIPLANAR(buffer.type)) {
+@@ -201,7 +209,7 @@ static int v4l2_request_dequeue_buffer(V4L2RequestContext *ctx,
+     if (V4L2_TYPE_IS_OUTPUT(buffer.type))
+         ctx->queued_output &= ~(1 << buffer.index);
+     else
+-        ctx->queued_capture &= ~(1 << buffer.index);
++        ctx->queued_capture &= ~(1ULL << buffer.index);
+ 
+     return 0;
+ }
+@@ -233,7 +241,7 @@ static int v4l2_request_wait_on_capture(V4L2RequestContext *ctx, uint32_t index)
+         v4l2_request_dequeue_completed_buffers(ctx, type);
+ 
+     // Wait on the specific CAPTURE buffer
+-    while (ctx->queued_capture & (1 << index)) {
++    while (ctx->queued_capture & (1ULL << index)) {
+         int ret = poll(&pollfd, 1, 2000);
+         if (ret <= 0)
+             goto fail;
+@@ -526,6 +534,13 @@ int ff_v4l2_request_start_frame(AVCodecContext *avctx,
+     if (ret)
+         return ret;
+ 
++    if (ctx->nb_dmabuf_capture) {
++        const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)frame->data[0];
++        if (index >= ctx->nb_dmabuf_capture || desc->nb_objects != 1)
++            return AVERROR(EINVAL);
++        ctx->capture_fd = desc->objects[0].fd;
++    }
++
+     // Ensure CAPTURE buffer is dequeued before reuse
+     ret = v4l2_request_wait_on_capture(ctx, index);
+     if (ret)
+@@ -739,6 +754,7 @@ int ff_v4l2_request_init(AVCodecContext *avctx,
+     hwfc = (AVHWFramesContext *)ctx->frames_ref->data;
+     fctx = hwfc->hwctx;
+     ctx->fctxi = fctx->internal;
++    ctx->nb_dmabuf_capture = fctx->nb_dmabuf_capture;
+ 
+     // Reset init controls after successful frames context initialization
+     ctx->init_controls = NULL;
+diff --git a/libavcodec/v4l2_request.h b/libavcodec/v4l2_request.h
+index 53759f2..fee3ec3 100644
+--- a/libavcodec/v4l2_request.h
++++ b/libavcodec/v4l2_request.h
+@@ -50,6 +50,8 @@ typedef struct V4L2RequestContext {
+     uint32_t queued_output;
+     uint32_t queued_request;
+     uint64_t queued_capture;
++    uint32_t nb_dmabuf_capture;
++    int capture_fd;
+     struct v4l2_ext_control *init_controls;
+     int nb_init_controls;
+ } V4L2RequestContext;
+diff --git a/libavutil/hwcontext_v4l2request.c b/libavutil/hwcontext_v4l2request.c
+index b6633d9..5ce8a26 100644
+--- a/libavutil/hwcontext_v4l2request.c
++++ b/libavutil/hwcontext_v4l2request.c
+@@ -23,10 +23,11 @@
+ #include <linux/media.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <unistd.h>
+ 
+ #include <drm_fourcc.h>
+-#include <libudev.h>
+ 
+ #include "avassert.h"
+ #include "hwcontext_drm.h"
+@@ -44,6 +45,7 @@ typedef struct V4L2RequestVideoDecoder {
+ typedef struct V4L2RequestDeviceContext {
+     V4L2RequestVideoDecoder *decoders;
+     int nb_decoders;
++    int nb_dmabuf_capture;
+ } V4L2RequestDeviceContext;
+ 
+ typedef struct V4L2RequestFramesContext {
+@@ -209,10 +211,15 @@ static int v4l2request_device_create(AVHWDeviceContext *hwdev, const char *devic
+                                      AVDictionary *opts, int flags)
+ {
+     V4L2RequestDeviceContext *hwctx = hwdev->hwctx;
++    const AVDictionaryEntry *entry;
+ 
+     hwctx->decoders = NULL;
+     hwctx->nb_decoders = 0;
+ 
++    // Number of CAPTURE buffers supplied by the caller
++    entry = av_dict_get(opts, "dmabuf_capture", NULL, 0);
++    hwctx->nb_dmabuf_capture = entry ? av_clip(atoi(entry->value), 0, 64) : 0;
++
+     // TODO: enumerate V4L2 Request API capable video decoders
+     //       and fill hwctx->decoders and hwctx->nb_decoders,
+     //       limit to decoders for the media 'device' when specified
+@@ -542,8 +549,22 @@ fail:
+     return ret;
+ }
+ 
++/*
++ * Find the video device node with this device number. Nodes are tried by name:
++ * there is no udev on Android, and its codec service may not list /dev.
++ */
++static int v4l2request_find_devnode(dev_t devnum, char *path, size_t size)
++{
++    for (int i = 0; i < 256; i++) {
++        struct stat st;
++        snprintf(path, size, "/dev/video%d", i);
++        if (!stat(path, &st) && S_ISCHR(st.st_mode) && st.st_rdev == devnum)
++            return 0;
++    }
++    return AVERROR(ENOENT);
++}
++
+ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
+-                                           struct udev *udev,
+                                            uint32_t pixelformat,
+                                            uint32_t buffersize)
+ {
+@@ -552,8 +573,7 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
+     struct media_device_info device_info;
+     struct media_v2_topology topology = {0};
+     struct media_v2_interface *interfaces;
+-    struct udev_device *device;
+-    const char *path;
++    char path[32];
+     dev_t devnum;
+     int ret;
+ 
+@@ -588,14 +608,9 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
+             continue;
+ 
+         devnum = makedev(interfaces[i].devnode.major, interfaces[i].devnode.minor);
+-        device = udev_device_new_from_devnum(udev, 'c', devnum);
+-        if (!device)
+-            continue;
+-
+-        path = udev_device_get_devnode(device);
+-        if (path)
++        ret = v4l2request_find_devnode(devnum, path, sizeof(path));
++        if (!ret)
+             ret = v4l2request_probe_video_device(hwfc, path, pixelformat, buffersize);
+-        udev_device_unref(device);
+ 
+         // Stop when we have found a capable video device
+         if (!ret) {
+@@ -616,19 +631,14 @@ fail:
+ }
+ 
+ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
+-                                          struct udev_device *device,
++                                          const char *path,
+                                           uint32_t pixelformat,
+                                           uint32_t buffersize)
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+-    const char *path;
+     int ret;
+ 
+-    path = udev_device_get_devnode(device);
+-    if (!path)
+-        return AVERROR(ENODEV);
+-
+     // Open enumerated media device
+     fctxi->media_fd = open(path, O_RDWR);
+     if (fctxi->media_fd < 0) {
+@@ -639,8 +649,7 @@ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
+     }
+ 
+     // Probe video devices of current media device
+-    ret = v4l2request_probe_video_devices(hwfc, udev_device_get_udev(device),
+-                                          pixelformat, buffersize);
++    ret = v4l2request_probe_video_devices(hwfc, pixelformat, buffersize);
+ 
+     // Cleanup when no capable video device was found
+     if (ret < 0) {
+@@ -652,44 +661,23 @@ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
+ }
+ 
+ static int v4l2request_probe_media_devices(AVHWFramesContext *hwfc,
+-                                           struct udev *udev,
+                                            uint32_t pixelformat,
+                                            uint32_t buffersize)
+ {
+-    struct udev_enumerate *enumerate;
+-    struct udev_list_entry *devices;
+-    struct udev_list_entry *entry;
+-    struct udev_device *device;
+-    int ret;
+-
+-    enumerate = udev_enumerate_new(udev);
+-    if (!enumerate)
+-        return AVERROR(ENOMEM);
++    int ret = AVERROR(ENOENT);
+ 
+-    udev_enumerate_add_match_subsystem(enumerate, "media");
+-    udev_enumerate_scan_devices(enumerate);
+-    devices = udev_enumerate_get_list_entry(enumerate);
+-
+-    ret = AVERROR(ENOENT);
+-    udev_list_entry_foreach(entry, devices) {
+-        const char *path = udev_list_entry_get_name(entry);
+-        if (!path)
+-            continue;
+-
+-        device = udev_device_new_from_syspath(udev, path);
+-        if (!device)
++    for (int i = 0; i < 64; i++) {
++        char path[32];
++        snprintf(path, sizeof(path), "/dev/media%d", i);
++        if (access(path, F_OK))
+             continue;
+ 
+-        // Probe media device for a capable video device
+-        ret = v4l2request_probe_media_device(hwfc, device, pixelformat, buffersize);
+-        udev_device_unref(device);
+-
+         // Stop when we have found a capable media and video device
++        ret = v4l2request_probe_media_device(hwfc, path, pixelformat, buffersize);
+         if (!ret)
+             break;
+     }
+ 
+-    udev_enumerate_unref(enumerate);
+     return ret;
+ }
+ 
+@@ -697,26 +685,16 @@ static int v4l2request_open_decoder(AVHWFramesContext *hwfc)
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     uint32_t buffersize;
+-    struct udev *udev;
+-    int ret;
+-
+     // Ensure codec pixelformat is set
+     if (!fctx->pixelformat)
+         return AVERROR(EINVAL);
+ 
+     // FIXME: locate a decoder using hwdevice context decoders
+ 
+-    udev = udev_new();
+-    if (!udev)
+-        return AVERROR(ENOMEM);
+-
+     buffersize = FFMAX(hwfc->width * hwfc->height * 3 / 2, 256 * 1024);
+ 
+     // Probe all media devices (auto-detection)
+-    ret = v4l2request_probe_media_devices(hwfc, udev, fctx->pixelformat, buffersize);
+-
+-    udev_unref(udev);
+-    return ret;
++    return v4l2request_probe_media_devices(hwfc, fctx->pixelformat, buffersize);
+ }
+ 
+ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
+@@ -877,6 +855,7 @@ fail:
+ static int v4l2request_frames_init(AVHWFramesContext *hwfc)
+ {
+     V4L2RequestFramesContext *hwctx = hwfc->hwctx;
++    V4L2RequestDeviceContext *devctx = hwfc->device_ctx->hwctx;
+     AVV4L2RequestFramesContextInternal *fctxi;
+     uint32_t pixelformat;
+     int ret;
+@@ -916,6 +895,30 @@ static int v4l2request_frames_init(AVHWFramesContext *hwfc)
+         }
+     }
+ 
++    // The caller supplies the CAPTURE buffers: only their slots are made here
++    hwctx->p.nb_dmabuf_capture = devctx->nb_dmabuf_capture;
++    hwctx->p.capture_stride = V4L2_TYPE_IS_MULTIPLANAR(fctxi->capture.format.type) ?
++                              fctxi->capture.format.fmt.pix_mp.plane_fmt[0].bytesperline :
++                              fctxi->capture.format.fmt.pix.bytesperline;
++    hwctx->p.capture_size = V4L2_TYPE_IS_MULTIPLANAR(fctxi->capture.format.type) ?
++                            fctxi->capture.format.fmt.pix_mp.plane_fmt[0].sizeimage :
++                            fctxi->capture.format.fmt.pix.sizeimage;
++    if (hwctx->p.nb_dmabuf_capture) {
++        struct v4l2_create_buffers buffers = {
++            .count = hwctx->p.nb_dmabuf_capture,
++            .memory = V4L2_MEMORY_DMABUF,
++            .format = fctxi->capture.format,
++        };
++        if (ioctl(fctxi->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
++            ret = AVERROR(errno);
++            av_log(hwfc, AV_LOG_ERROR, "Failed to create %d DMABUF CAPTURE buffers: %s (%d)\n",
++                   hwctx->p.nb_dmabuf_capture, strerror(errno), errno);
++            return ret;
++        }
++        hwctx->p.nb_dmabuf_capture = FFMIN(buffers.count, hwctx->p.nb_dmabuf_capture);
++        hwfc->initial_pool_size = 0;
++    }
++
+     // Initialize buffer pool for CAPTURE buffers
+     fctxi->capture.pool = av_buffer_pool_init2(sizeof(struct v4l2_buffer), hwfc,
+                                                v4l2request_capture_buffer_alloc, NULL);
+@@ -954,7 +957,7 @@ static void v4l2request_frames_uninit(AVHWFramesContext *hwfc)
+         fctxi->video_fd = -1;
+     }
+ 
+-    if (fctxi->media_fd) {
++    if (fctxi->media_fd >= 0) {
+         close(fctxi->media_fd);
+         fctxi->media_fd = -1;
+     }
+diff --git a/libavutil/hwcontext_v4l2request.h b/libavutil/hwcontext_v4l2request.h
+index ec6bead..2d434ef 100644
+--- a/libavutil/hwcontext_v4l2request.h
++++ b/libavutil/hwcontext_v4l2request.h
+@@ -65,6 +65,27 @@ typedef struct AVV4L2RequestFramesContext {
+      */
+     struct v4l2_ext_control *init_controls;
+     int nb_init_controls;
++
++    /**
++     * Number of CAPTURE buffers the caller supplies as DMA-BUFs, from the
++     * "dmabuf_capture" option given to av_hwdevice_ctx_create(); 0 when the
++     * driver allocates them.
++     *
++     * With it, AVCodecContext.get_buffer2() must return AV_PIX_FMT_DRM_PRIME
++     * frames whose data[0] is an AVDRMFrameDescriptor with one object and whose
++     * data[1] is the CAPTURE buffer index to use, below this number. An index
++     * stays tied to a DMA-BUF for as long as any frame that uses it exists.
++     * Frames are returned to the caller as they are with driver allocated
++     * buffers: decoded.
++     */
++    int nb_dmabuf_capture;
++
++    /**
++     * Layout the DMA-BUFs must have, set during initialization: bytes per line,
++     * and the size that also covers what the driver keeps behind the picture.
++     */
++    uint32_t capture_stride;
++    uint32_t capture_size;
+ } AVV4L2RequestFramesContext;
+ 
+ #endif /* AVUTIL_HWCONTEXT_V4L2REQUEST_H */
+--- a/libavcodec/v4l2_request.c
++++ b/libavcodec/v4l2_request.c
+@@ -208,8 +208,14 @@
+     // Mark the buffer as dequeued
+     if (V4L2_TYPE_IS_OUTPUT(buffer.type))
+         ctx->queued_output &= ~(1 << buffer.index);
+-    else
++    else {
+         ctx->queued_capture &= ~(1ULL << buffer.index);
++        // The driver gives back a picture it could not decode with this flag only
++        if (buffer.flags & V4L2_BUF_FLAG_ERROR)
++            ctx->failed_capture |= 1ULL << buffer.index;
++        else
++            ctx->failed_capture &= ~(1ULL << buffer.index);
++    }
+ 
+     return 0;
+ }
+@@ -504,8 +510,23 @@
+     FrameDecodeData *fdd = frame->private_ref;
+     V4L2RequestContext *ctx = fdd->hwaccel_priv;
+ 
++    bool failed;
++    int ret;
++
+     // Wait on CAPTURE buffer before returning the frame to application
+-    return v4l2_request_wait_on_capture(ctx, index);
++    ret = v4l2_request_wait_on_capture(ctx, index);
++    if (ret < 0)
++        return ret;
++
++    ff_mutex_lock(&ctx->mutex);
++    failed = ctx->failed_capture & (1ULL << index);
++    ff_mutex_unlock(&ctx->mutex);
++    if (failed) {
++        av_log(ctx, AV_LOG_ERROR, "The driver could not decode CAPTURE buffer %d\n", index);
++        return AVERROR_INVALIDDATA;
++    }
++
++    return 0;
+ }
+ 
+ int ff_v4l2_request_reset_picture(AVCodecContext *avctx, V4L2RequestPictureContext *pic)
+--- a/libavcodec/v4l2_request.h
++++ b/libavcodec/v4l2_request.h
+@@ -50,6 +50,7 @@
+     uint32_t queued_output;
+     uint32_t queued_request;
+     uint64_t queued_capture;
++    uint64_t failed_capture;
+     uint32_t nb_dmabuf_capture;
+     int capture_fd;
+     struct v4l2_ext_control *init_controls;
+--- a/libavcodec/v4l2_request_av1.c
++++ b/libavcodec/v4l2_request_av1.c
+@@ -138,6 +138,7 @@
+         V4L2_AV1_FRAME_RESTORE_SGRPROJ,
+     };
+     int i, j;
++    unsigned int sb_shift;
+ 
+     *ctrl = (struct v4l2_ctrl_av1_frame) {
+         .tile_info = {
+@@ -231,14 +232,17 @@
+     if (frame_header->uniform_tile_spacing_flag)
+         ctrl->tile_info.flags |= V4L2_AV1_TILE_INFO_FLAG_UNIFORM_TILE_SPACING;
+ 
++    // The tiles start at superblocks; V4L2 counts in 4x4 blocks (AV1 5.9.15, sbShift).
++    sb_shift = s->raw_seq->use_128x128_superblock ? 5 : 4;
++
+     for (i = 0; i < frame_header->tile_cols; i++) {
+-        ctrl->tile_info.mi_col_starts[i] = frame_header->tile_start_col_sb[i];
++        ctrl->tile_info.mi_col_starts[i] = frame_header->tile_start_col_sb[i] << sb_shift;
+         ctrl->tile_info.width_in_sbs_minus_1[i] = frame_header->width_in_sbs_minus_1[i];
+     }
+     ctrl->tile_info.mi_col_starts[i] = 2 * ((cbctx->frame_width + 7) >> 3);
+ 
+     for (i = 0; i < frame_header->tile_rows; i++) {
+-        ctrl->tile_info.mi_row_starts[i] = frame_header->tile_start_row_sb[i];
++        ctrl->tile_info.mi_row_starts[i] = frame_header->tile_start_row_sb[i] << sb_shift;
+         ctrl->tile_info.height_in_sbs_minus_1[i] = frame_header->height_in_sbs_minus_1[i];
+     }
+     ctrl->tile_info.mi_row_starts[i] = 2 * ((cbctx->frame_height + 7) >> 3);

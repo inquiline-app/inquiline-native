@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android's own switch for the Battery entry, which would read "0% - Unknown". -->
+    <bool name="config_show_top_level_battery">false</bool>
+</resources>

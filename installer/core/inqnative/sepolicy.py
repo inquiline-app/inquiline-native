@@ -7,7 +7,7 @@ same secilc flags init uses. Python port of gb/sepolicy.sh. First the stock poli
 and must equal Google's precompiled_sepolicy byte for byte: that proves the inputs and the
 compiler match before our rules are added.
 """
-import os, struct, subprocess, tempfile
+import struct, subprocess, tempfile
 from pathlib import Path
 from . import lp
 
