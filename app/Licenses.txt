@@ -24,6 +24,7 @@ Startup and Android drivers
   Android Open Source Project      Apache-2.0      https://source.android.com
     (Cuttlefish audio, Bluetooth, graphics and security services, minigbm: BSD-3-Clause)
   speakerguardd                    MIT             https://github.com/aurora-silicon/speakerguardd
+  XZ for Java                      0BSD            https://tukaani.org/xz/java.html
   WebRTC noise suppression         BSD-3-Clause    https://webrtc.org
   FFmpeg 9.0.3                     LGPL-2.1        https://ffmpeg.org
   ffmpeg_codec2                    Apache-2.0      https://github.com/LineageOS/android_external_stagefright-plugins

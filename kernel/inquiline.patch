@@ -110,6 +110,233 @@ index 12e0b487e..34bcaf94e 100644
  	bioset_exit(&enc_bio_set);
  out:
  	return err;
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index 6aded01a0..a7d49f366 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -1804,6 +1804,9 @@ struct apple_dcp {
+ 	 */
+ 	atomic_t boot_scanout_state;
+ 
++	/* J313: the first dcp_poweron() cycles the panel handed over lit */
++	bool panel_cold_poweron;
++
+ 	/* enable CRC calculation */
+ 	bool crc_enabled;
+ 
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index 172539e68..edbe8223a 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -7843,6 +7843,36 @@ int dcp_typec_prepare_route(struct apple_dcp *dcp)
+ 	return ready ? 0 : -ETIMEDOUT;
+ }
+ 
++/*
++ * Set once the boot loader's panel has been power-cycled.  The framebuffer
++ * node outlives the handover, so a later bind must not take it again; a bind
++ * that fails before the cycle leaves it for the retry.
++ */
++static bool dcp_panel_handover_taken;
++
++/*
++ * J313 on DCP 13.5 finds its panel already on from the boot loader
++ * (set_device_enabled 1 -> 1), so the first power-on only sets a mode:
++ * the firmware never powers up its video interface or LTM block and
++ * logs that it could not find the Backlight service.  It then takes
++ * the levels Linux swaps in and reports them back, but the panel stays
++ * at the boot level until a DPMS cycle.  Give it that cycle once, as
++ * dcp_poweroff() runs it for an internal panel.
++ */
++static void dcp_cycle_handed_over_panel(struct apple_dcp *dcp)
++{
++	if (!dcp->panel_cold_poweron)
++		return;
++
++	dcp->panel_cold_poweron = false;
++	dcp_panel_handover_taken = true;
++	dev_info(dcp->dev, "power-cycling the panel handed over by the boot loader\n");
++	cancel_delayed_work(&dcp->swap_watchdog_wq);
++	if (dcp->avep)
++		av_service_disconnect(dcp);
++	_dcp_poweroff(dcp, false);
++}
++
+ static void _dcp_poweron(struct apple_dcp *dcp)
+ {
+ 	KUNIT_STATIC_STUB_REDIRECT(_dcp_poweron, dcp);
+@@ -8066,6 +8096,8 @@ int dcp_poweron(struct platform_device *pdev)
+ 	if (READ_ONCE(dcp->crashed))
+ 		return -EIO;
+ 
++	dcp_cycle_handed_over_panel(dcp);
++
+ 	_dcp_poweron(dcp);
+ 	if (dcp->avep)
+ 		av_service_connect(dcp);
+@@ -10211,6 +10243,53 @@ static void dcp_read_notch(struct apple_dcp *dcp)
+ 			 dcp_notch_dynamic(dcp) ? "" : " for this boot");
+ }
+ 
++/*
++ * J313 BrightnessLCD::nitsToDBV rejects 395 nits and above.  iDAC 1956 is
++ * accepted and 1957 is not, so 394 is the brightest level that applies.
++ * apple,max-brightness on this panel is 420; 100% must land on 394.
++ */
++#define DCP_J313_MAX_NITS 394U
++
++static bool dcp_panel_is_j313(const struct apple_dcp *dcp,
++			      const struct device_node *panel_np)
++{
++	if (panel_np && of_device_is_compatible(panel_np, "apple,panel-j313"))
++		return true;
++	if (dcp->panel_identity &&
++	    (!strcmp(dcp->panel_identity->metadata.name, "J313") ||
++	     !strcmp(dcp->panel_identity->adt.name, "J313")))
++		return true;
++	return false;
++}
++
++/*
++ * The boot loader hands a panel over lit as an available simple-framebuffer
++ * whose "panel" points at it, until the first power-on has cycled it (see
++ * dcp_panel_handover_taken).
++ */
++static bool dcp_panel_handed_over(struct device_node *panel_np)
++{
++	struct device_node *fb, *panel;
++	bool lit = false;
++
++	if (dcp_panel_handover_taken)
++		return false;
++
++	for_each_compatible_node(fb, NULL, "simple-framebuffer") {
++		if (!of_device_is_available(fb))
++			continue;
++		panel = of_parse_phandle(fb, "panel", 0);
++		lit = panel == panel_np;
++		of_node_put(panel);
++		if (lit) {
++			of_node_put(fb);
++			break;
++		}
++	}
++
++	return lit;
++}
++
+ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *data)
+ {
+ 	struct device_node *panel_np;
+@@ -10367,6 +10446,23 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
+ 		}
+ 
+ 		dcp_panel_read_dimensions(dcp, panel_np);
++		if (dcp_panel_is_j313(dcp, panel_np)) {
++			dcp->panel_cold_poweron =
++				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
++				dcp_panel_handed_over(panel_np);
++			/*
++			 * Only this panel.  The backlight device's maximum is
++			 * this value, so 100% asks the firmware for
++			 * DCP_J313_MAX_NITS.
++			 */
++			if (dcp->brightness.maximum > DCP_J313_MAX_NITS) {
++				dcp->brightness.maximum = DCP_J313_MAX_NITS;
++				if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
++					dcp->brightness.nits = DCP_J313_MAX_NITS;
++				dev_info(dev, "capping panel backlight at %u nits\n",
++					 DCP_J313_MAX_NITS);
++			}
++		}
+ 		of_node_put(panel_np);
+ 		/* Read target metadata for H17P and desktop firmware alike. */
+ 		dcp_panel_read_adt(dcp);
+diff --git a/drivers/gpu/drm/apple/dcp_backlight.c b/drivers/gpu/drm/apple/dcp_backlight.c
+index 8674a2697..efcc77f30 100644
+--- a/drivers/gpu/drm/apple/dcp_backlight.c
++++ b/drivers/gpu/drm/apple/dcp_backlight.c
+@@ -281,6 +281,11 @@ static int dcp_get_brightness(struct backlight_device *bd)
+ 	actual = dcp_bl_presented_actual(&dcp->brightness.presented,
+ 					 READ_ONCE(dcp->brightness.nits));
+ 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
++	if (actual < 0)
++		return 0;
++	if (bd->props.max_brightness > 0 &&
++	    actual > bd->props.max_brightness)
++		return bd->props.max_brightness;
+ 	return actual;
+ }
+ 
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index 6db7aee4a..45e7e60c1 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -1628,7 +1628,12 @@ static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *pr
+ 			break;
+ #endif
+ 		if (dcp_has_panel(dcp)) {
+-			dcp->brightness.nits = prop->value / dcp->brightness.scale;
++			u32 nits = prop->value / dcp->brightness.scale;
++
++			/* Firmware can report the old 420-nit scale above the cap. */
++			if (dcp->brightness.maximum && nits > dcp->brightness.maximum)
++				nits = dcp->brightness.maximum;
++			dcp->brightness.nits = nits;
+ 			/* notify backlight device of the initial brightness */
+ 			if (!dcp->brightness.bl_dev && dcp->brightness.maximum > 0)
+ 				schedule_work(&dcp->bl_register_wq);
+@@ -4133,19 +4138,16 @@ static u32 dcpep_cb_set_tiling_state_v26_6(struct apple_dcp *dcp,
+ 
+ static u8 dcpep_cb_create_backlight_service(struct apple_dcp *dcp)
+ {
+-#if DCP_FW_H17(DCP_FW_VER)
+ 	/*
+-	 * H17P asks during start_ios_gated, before any mode is known, but
+-	 * dcp_has_panel() only becomes true once the panel dimensions have been
+-	 * parsed.  An internal panel always has a backlight, so answer for the
+-	 * connector; answering false makes the firmware report that it could
+-	 * not find the backlight service.
++	 * Firmware asks during start_ios_gated. On J313 the panel node is
++	 * read first, so width_mm is already set and dcp_has_panel() is
++	 * already true. Answering eDP as well does not change this return
++	 * value. DCP 13.5 still logs that it could not find the backlight
++	 * service, and writes still apply only after a modeset.
++	 * External displays are not eDP.
+ 	 */
+ 	return dcp_has_panel(dcp) ||
+ 	       dcp->connector_type == DRM_MODE_CONNECTOR_eDP;
+-#else
+-	return dcp_has_panel(dcp);
+-#endif
+ }
+ 
+ TRAMPOLINE_VOID(trampoline_nop, dcpep_cb_nop);
+diff --git a/drivers/gpu/drm/apple/systemep.c b/drivers/gpu/drm/apple/systemep.c
+index b8c1d5860..565275673 100644
+--- a/drivers/gpu/drm/apple/systemep.c
++++ b/drivers/gpu/drm/apple/systemep.c
+@@ -133,6 +133,7 @@ static int powerlog_report(struct apple_epic_service *service, enum epic_subtype
+ 	struct dcp_parse_ctx parse_ctx;
+ 	struct apple_dcp *dcp = service->ep->dcp;
+ 	int ret;
++	u32 nits;
+ 
+ 	/* Keep the existing filtering on active non-desktop backends. */
+ 	if (dcp_backlight_active(dcp))
+@@ -183,7 +184,11 @@ static int powerlog_report(struct apple_epic_service *service, enum epic_subtype
+ 		return 0;
+ 	}
+ 
+-	dcp->brightness.nits = mnits.millinits / 1000;
++	nits = mnits.millinits / 1000;
++	/* Firmware can report the old 420-nit scale above the cap. */
++	if (dcp->brightness.maximum && nits > dcp->brightness.maximum)
++		nits = dcp->brightness.maximum;
++	dcp->brightness.nits = nits;
+ 	/* H17G publishes no NITS property; its first report registers the device. */
+ 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
+ 	    dcp_has_panel(dcp) && !dcp->brightness.bl_dev && dcp->brightness.maximum > 0)
 diff --git a/drivers/hid/dockchannel-hid/dockchannel-hid.c b/drivers/hid/dockchannel-hid/dockchannel-hid.c
 index 294a2731a..ae15a632f 100644
 --- a/drivers/hid/dockchannel-hid/dockchannel-hid.c
@@ -829,3 +1056,15 @@ index 577eb9e9e..08c7966a3 100644
  	dai_drivers = devm_kzalloc(
  		&pdev->dev, sizeof(*dai_drivers) * 2 * nclusters, GFP_KERNEL);
  	if (!dai_drivers)
+diff --git a/tools/asahi/backlight-coldboot-tests.py b/tools/asahi/backlight-coldboot-tests.py
+index 58b2e5449..ccb2f8066 100755
+--- a/tools/asahi/backlight-coldboot-tests.py
++++ b/tools/asahi/backlight-coldboot-tests.py
+@@ -126,6 +126,7 @@ POWER_STUB(av_service_connect)
+ POWER_STUB(dcp_hdmi_off_hold_end)
+ /* The T8142 external-display hold (dcp.c) is tested on hardware. */
+ POWER_STUB(dcp_ext_hold)
++POWER_STUB(dcp_cycle_handed_over_panel)
+ static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
+ static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
+ static void cancel_work_sync(struct work_struct *p) { (void)p; }

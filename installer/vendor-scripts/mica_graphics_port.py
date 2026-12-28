@@ -1,6 +1,6 @@
 """Add the graphics stack to the vendor overlay: Aurora Silicon's Mesa, the minigbm allocator, and the generic DRM composer; and what else connects Android to the Mac."""
 from pathlib import Path
-import json,os
+import hashlib,json,os
 R=Path(__file__).resolve().parents[1]
 def mac_powerhint(text,cpu):
  # cpu: this Mac's slow and fast cores and their speeds, from its device tree (inqnative/devicetree.py).
@@ -140,6 +140,26 @@ on early-init
 on post-fs
     start vendor.inq-recorder
 ''','vendor_configs_file')
+ # App: the Mac app's window in Android (restart to macOS, report a problem, sponsor), with the domain of an
+ # ordinary app. Its helper reads the recorder's partition and restarts the Mac; only this app reaches it.
+ APP=GUEST/'app';kit=R.parent/'version.json'
+ # Android remembers what it read of a built-in app by its path and date, and every date here is the same:
+ # a new build gets a new folder, or Android would go on with the old one's permissions.
+ apk=(APP/'InquilineNative.apk').read_bytes()
+ add('app/InquilineNative-'+hashlib.sha256(apk).hexdigest()[:8]+'/InquilineNative.apk',apk,'vendor_app_file',0o644)
+ add('bin/inq-app-helper',(APP/'inq-app-helper').read_bytes(),'inquiline_app_helper_exec',0o755)
+ add('etc/inquiline-version',(json.loads(kit.read_text()).get('version','') if kit.exists() else '').encode()+b'\n','vendor_configs_file',0o644)
+ add('etc/init/inq-app-helper.rc',b'''service vendor.inq-app-helper /vendor/bin/inq-app-helper /dev/block/by-name/recovery_a /vendor/etc/inquiline-version
+    class main
+    user root
+    group root
+    capabilities
+    socket inq-app stream 0666 root root
+    task_profiles ServiceCapacityLow
+''','vendor_configs_file')
+ signers=original('etc/selinux/vendor_mac_permissions.xml');assert signers.count(b'</policy>')==1
+ add('etc/selinux/vendor_mac_permissions.xml',signers.replace(b'</policy>',b'<signer signature="'+(APP/'signer.hex').read_bytes().strip()+b'"><seinfo value="inquiline"/></signer></policy>'),'vendor_configs_file')
+ add('etc/selinux/vendor_seapp_contexts',original('etc/selinux/vendor_seapp_contexts').rstrip(b'\n')+b'\nuser=_app seinfo=inquiline name=org.inquiline.android domain=inquiline_app type=app_data_file levelFrom=all\n','vendor_configs_file')
  # Speakers: Aurora Silicon's speakerguardd holds them (boot/speaker). This Mac's description comes
  # from the installer (inqnative/speaker.py); without one the speakers stay off, the rest works.
  # mic.bin is the built-in microphones', for libmacmic.
@@ -217,5 +237,5 @@ on post-fs-data
  lines += ['# This Mac.']+[k+'='+v for k,v in props.items()]
  add('build.prop',('\n'.join(lines)+'\n').encode(),'vendor_file',0o600)
  contexts=original('etc/selinux/vendor_file_contexts')+b'\n/dev/dri/card[0-9]+ u:object_r:gpu_device:s0\n'
- contexts+=b'/vendor/bin/hw/vendor\\.inquiline\\.charge-control u:object_r:hal_inquiline_charge_exec:s0\n/vendor/bin/gbhci u:object_r:inquiline_gbhci_exec:s0\n/vendor/bin/inq-lid u:object_r:inquiline_lid_exec:s0\n/vendor/bin/inq-recorder u:object_r:inquiline_recorder_exec:s0\n/dev/block/by-name/recovery_a u:object_r:recovery_block_device:s0\n/vendor/bin/(inq-speakerguard|speakerguardd) u:object_r:inquiline_speaker_exec:s0\n/dev/speakerguardd(/.*)? u:object_r:inquiline_speaker_run:s0\n'
+ contexts+=b'/vendor/bin/hw/vendor\\.inquiline\\.charge-control u:object_r:hal_inquiline_charge_exec:s0\n/vendor/bin/gbhci u:object_r:inquiline_gbhci_exec:s0\n/vendor/bin/inq-lid u:object_r:inquiline_lid_exec:s0\n/vendor/bin/inq-recorder u:object_r:inquiline_recorder_exec:s0\n/vendor/bin/inq-app-helper u:object_r:inquiline_app_helper_exec:s0\n/dev/socket/inq-app u:object_r:inquiline_app_socket:s0\n/dev/block/by-name/recovery_a u:object_r:recovery_block_device:s0\n/vendor/bin/(inq-speakerguard|speakerguardd) u:object_r:inquiline_speaker_exec:s0\n/dev/speakerguardd(/.*)? u:object_r:inquiline_speaker_run:s0\n'
  add('etc/selinux/vendor_file_contexts',contexts,'vendor_configs_file')

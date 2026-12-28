@@ -71,7 +71,7 @@ ID_=$( { (cd "$E/kit" && find . -type f ! -name version.json | LC_ALL=C sort | t
   (cd "$E/core/inqnative" && shasum -a 256 assemble.py boot.py devicetree.py initrd.py sepolicy.py speaker.py stage2.py)
   (cd "$E/core/aurora" && find . -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256); } | shasum -a 256 | cut -c1-16)
 ANDROID=$(cd "$E/core" && python3 -B -c 'from inqnative import google; print(google.pins.GOOGLEBOOK["zip_sha256"])')
-echo "{\"id\": \"$ID_\", \"build\": $BUILD, \"android\": \"$ANDROID\"}" > "$E/kit/version.json"; cat "$E/kit/version.json"
+echo "{\"id\": \"$ID_\", \"build\": $BUILD, \"version\": \"$VERSION\", \"android\": \"$ANDROID\"}" > "$E/kit/version.json"; cat "$E/kit/version.json"
 find "$E" -type f -print0 | while IFS= read -r -d '' f; do
   if file -b "$f" | grep -q Mach-O; then sign "$f" 2>/dev/null; fi
 done

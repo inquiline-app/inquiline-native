@@ -11,3 +11,8 @@ def apply(add):
  # Advertising an absent Weaver caused waitForDeclaredService to hang.
  add('etc/vintf/manifest/android.hardware.weaver-service.android-desktop.xml',b'<manifest version="9.0" type="device"/>\n','vendor_configs_file')
  add('etc/init/android.hardware.weaver-service.android-desktop.rc',b'# No Weaver hardware here.\n','vendor_configs_file')
+ # The desktop image's OEM lock keeps its state in a Chromebook's firmware (crossystem). On a Mac that fails, the
+ # service stops and takes system_server with it, over and over: supervised (Family Link) accounts turn OEM unlock off.
+ # Android starts its OEM lock service only when a device has one, so do not offer it.
+ add('etc/vintf/manifest/vendor.google.desktop.oemlock-service.xml',b'<manifest version="9.0" type="device"/>\n','vendor_configs_file')
+ add('etc/init/vendor.google.desktop.oemlock-service.rc',b'# No OEM lock here.\n','vendor_configs_file')

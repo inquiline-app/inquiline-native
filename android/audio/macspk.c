@@ -53,6 +53,8 @@
 #include <tinyalsa/plugin.h>
 #include "speaker_conf.h"
 
+int pcm_state(struct pcm *pcm);     /* tinyalsa exports it, but its header leaves it out */
+
 #define BLOCK 512               /* the plugins' quantum: the tuning was measured with it */
 #define QUEUE 3                 /* blocks of silence ahead of the program in the speaker PCM */
 #define PCM_PERIODS 8
@@ -267,6 +269,10 @@ static int amps_wait(void) {
         /* room for a block, never less than the silence queue behind it */
         unsigned avail; struct timespec ts;
         for (;;) {
+            /* A system sleep and a withdrawn grant stop the stream. Its position then stands still and
+             * tinyalsa reports it without an error: waiting for it to move would never end. */
+            int state = pcm_state(E.spk);
+            if (state != PCM_STATE_RUNNING) { ALOGE("speakers stopped (state %d)", state); return -1; }
             if (pcm_get_htimestamp(E.spk, &avail, &ts)) return -1;
             int queued = BLOCK * PCM_PERIODS - (int)avail;
             if (queued <= (QUEUE - 1) * BLOCK) return 0;

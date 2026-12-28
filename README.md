@@ -108,9 +108,9 @@ If you see “macOS needs to be reinstalled”, **don't reinstall anything**. Yo
 - **To open Android,** choose **Restart to Android…** in the app. This is for one start only: the one after that opens macOS again. Or hold the power button while the Mac starts, and choose **Inquiline Native** (**InquilineOS** if you first installed version 0.1 or 0.2).
 
   <p align="center"><img src="docs/images/install/10-restart.png" width="480" alt="The app shows “Android 17”, with a Restart to Android button"></p>
-- **To go back to macOS,** shut Android down and press the power button.
+- **To go back to macOS,** open **Inquiline Native** in Android and choose **Restart to macOS…**. Or shut Android down and press the power button.
 - **To update,** open the app. New versions of the app carry new Mac drivers for Android, and **Update…** writes them. Your Android apps and data stay.
-- **If something doesn't work,** choose **Report a Problem…** in the app. It also works when Android crashes or doesn't start.
+- **If something doesn't work,** choose **Report a Problem…** in the app, on macOS or in Android. If Android crashes or doesn't start, use the one on macOS.
 - **To remove it,** choose **Remove…** in the app. Android and all its data are deleted, and the space goes back to macOS. Never remove it any other way: see [Remove Android](#remove-android).
 
 ### Remove Android
@@ -176,7 +176,7 @@ Inquiline Native has no account and sends nothing about you on its own. The app 
 | [`installer`](installer) | The install engine, and the scripts that rebuild `vendor` |
 | [`kernel`](kernel) | Our changes to Aurora Silicon's kernel, and its configuration |
 | [`boot`](boot) | How the startup file is put together, and Android's first program |
-| [`android`](android) | Drivers and services for Android: audio, Bluetooth, camera, sensors, charging, graphics |
+| [`android`](android) | Drivers and services for Android: audio, Bluetooth, camera, sensors, charging, graphics. And our app in Android |
 
 The build scripts are the ones we use, and they expect our folder layout. The complete source of the GPL parts is attached to every release as `sources`; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 

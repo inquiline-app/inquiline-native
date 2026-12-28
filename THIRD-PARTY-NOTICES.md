@@ -45,6 +45,7 @@ What we change in the projects below is in this repository. For the parts under 
 | Sensors service (AOSP example) | Android 17 | Apache-2.0 | <https://android.googlesource.com> | `android/device/j415/sensors` |
 | [speakerguardd](https://github.com/aurora-silicon/speakerguardd) | e90a629 | MIT | <https://github.com/aurora-silicon/speakerguardd> | started by `android/audio/inq-speakerguard.c` |
 | [zlib](https://zlib.net), from the Android NDK | r28c | zlib | <https://github.com/madler/zlib> | linked into `android/recorder/inq-recorder.c` |
+| [XZ for Java](https://tukaani.org/xz/java.html) | 1.12 | 0BSD | <https://github.com/tukaani-project/xz-java> | none; used by `android/app` |
 | [WebRTC](https://webrtc.org) noise suppression | as in Android 17 | BSD-3-Clause | <https://android.googlesource.com/platform/external/webrtc> | used by `android/audio/noise` |
 | [FFmpeg](https://ffmpeg.org), video decoders only | 9.0.3 | LGPL-2.1-or-later | <https://ffmpeg.org> | `android/video/v4l2-request.patch`, `android/video/ffmpeg-android.patch` |
 | [ffmpeg_codec2](https://github.com/LineageOS/android_external_stagefright-plugins), LineageOS's | as in `android/video/c2` | Apache-2.0 | <https://github.com/LineageOS/android_external_stagefright-plugins> | `android/video/c2` |
