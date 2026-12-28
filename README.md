@@ -21,6 +21,7 @@ These people run it on their Macs and told us. Thank you!
 
 | Mac | Confirmed by |
 |---|---|
+| MacBook Neo | [@renbexren](https://github.com/renbexren) ([#5](https://github.com/inquiline-app/inquiline-native/issues/5)). 5 GHz Wi-Fi may not connect |
 | MacBook Air 13″ (M3) | [@GeantW0rld](https://github.com/GeantW0rld) ([#4](https://github.com/inquiline-app/inquiline-native/issues/4)) |
 | MacBook Pro 13″ (M1) | [@xit3a](https://github.com/xit3a) ([#2](https://github.com/inquiline-app/inquiline-native/issues/2)). The trackpad can freeze |
 | MacBook Air 13″ (M1) | [@Nathan1887](https://github.com/Nathan1887) ([#1](https://github.com/inquiline-app/inquiline-native/issues/1)) |
@@ -147,7 +148,7 @@ The Macs people have confirmed are under [Works on](#works-on). The others:
 
 | | |
 |---|---|
-| Simulated only | The other Macs with M1 to M6, and the MacBook Neo. Every installation step passes with their hardware description, but we haven't heard from one that runs it yet |
+| Simulated only | The other Macs with M1 to M6. Every installation step passes with their hardware description, but we haven't heard from one that runs it yet |
 | Can't be installed yet | MacBook Pro 14″ (M6), iMac (M6) |
 | Speakers stay silent for now | iMac (M1, M3, M4), Mac mini (M4 Pro, M5 Pro), Mac Pro (M2 Ultra). Headphones and connected screens work |
 
