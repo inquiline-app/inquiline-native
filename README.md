@@ -4,7 +4,7 @@
 
 <h1 align="center">Inquiline Native</h1>
 
-<p align="center"><b>Google's own desktop Android 17, native on Mac.</b><br>Installed next to macOS. Not a custom ROM, not a virtual machine.</p>
+<p align="center"><b>Run Googlebook OS natively on Apple Silicon Macs.</b><br>Google's own desktop Android 17, installed next to macOS. Not a custom ROM, not a virtual machine. Not affiliated with Google.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-M1%20to%20M6-lightgrey" alt="Macs with M1 to M6">
