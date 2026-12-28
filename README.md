@@ -11,9 +11,24 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
-<p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
+<p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="#works-on">Works on</a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
 
 <p align="center"><img src="docs/images/android-on-mac.png" width="820" alt="Android 17's desktop running on a MacBook Air: wallpaper, a calendar widget, app folders and the taskbar"></p>
+
+## Works on
+
+These people run it on their Macs and told us. Thank you!
+
+| Mac | Confirmed by |
+|---|---|
+| MacBook Air 13″ (M3) | [@GeantW0rld](https://github.com/GeantW0rld) ([#4](https://github.com/inquiline-app/inquiline-native/issues/4)) |
+| MacBook Pro 13″ (M1) | [@xit3a](https://github.com/xit3a) ([#2](https://github.com/inquiline-app/inquiline-native/issues/2)). The trackpad can freeze |
+| MacBook Air 13″ (M1) | [@Nathan1887](https://github.com/Nathan1887) ([#1](https://github.com/inquiline-app/inquiline-native/issues/1)) |
+| MacBook Air 15″ (M2), Mac mini (M4) | [@mehmedian](https://github.com/mehmedian) |
+
+**Does it work on yours?** [Open an issue](https://github.com/inquiline-app/inquiline-native/issues/new) and I'll add you.
+
+## What it is
 
 Inquiline Native puts Google's desktop Android on your Mac's disk, beside macOS. It starts on the Mac's own hardware, with no virtual machine in between.
 
@@ -29,7 +44,7 @@ If you want Android apps in windows on your Mac desktop, that's [Inquiline](http
 
 Installing changes your Mac's disk. Please read this first.
 
-- **Which Macs.** Macs with M1 to M6 and the MacBook Neo. See [Macs](#macs) for the ones it runs on and the few that can't be installed yet.
+- **Which Macs.** Macs with M1 to M6 and the MacBook Neo. See [Works on](#works-on) for the ones people have confirmed, and [Macs](#macs) for the few that can't be installed yet.
 - **Back up your Mac.** Installing makes macOS's part of the disk smaller. Your files stay, but have a backup before you change a disk.
 - **You choose the size once.** Android gets at least 32 GB, and the size can't be changed later without installing again.
 - **Android's screen lock is weaker than your Mac's.** It isn't backed by a security chip here. Android's data is encrypted, but don't rely on it for sensitive accounts.
@@ -128,18 +143,7 @@ Found a problem? Please [open an issue](https://github.com/inquiline-app/inquili
 
 ## Macs
 
-It works on these, and these people confirmed it. Thank you!
-
-| Mac | Confirmed by |
-|---|---|
-| MacBook Air 13″ (M3) | [@GeantW0rld](https://github.com/GeantW0rld) ([#4](https://github.com/inquiline-app/inquiline-native/issues/4)) |
-| MacBook Pro 13″ (M1) | [@xit3a](https://github.com/xit3a) ([#2](https://github.com/inquiline-app/inquiline-native/issues/2)). The trackpad can freeze |
-| MacBook Air 13″ (M1) | [@Nathan1887](https://github.com/Nathan1887) ([#1](https://github.com/inquiline-app/inquiline-native/issues/1)) |
-| MacBook Air 15″ (M2), Mac mini (M4) | [@mehmedian](https://github.com/mehmedian) |
-
-**Does it work on yours?** [Open an issue](https://github.com/inquiline-app/inquiline-native/issues/new) and I'll add you.
-
-The others:
+The Macs people have confirmed are under [Works on](#works-on). The others:
 
 | | |
 |---|---|
