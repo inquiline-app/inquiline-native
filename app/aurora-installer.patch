@@ -952,10 +952,10 @@ index 549adc5..be24bc8 100644
      let model = InstallerModel()
 diff --git a/macOS/Sources/AuroraAppleInstaller/AndroidSystemInstallation.swift b/macOS/Sources/AuroraAppleInstaller/AndroidSystemInstallation.swift
 new file mode 100644
-index 0000000..e0e5a14
+index 0000000..a48c89d
 --- /dev/null
 +++ b/macOS/Sources/AuroraAppleInstaller/AndroidSystemInstallation.swift
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,167 @@
 +#if os(macOS)
 +  import Darwin
 +  import Foundation
@@ -1087,6 +1087,9 @@ index 0000000..e0e5a14
 +      let lines = BoundedStandardErrorCollector { line in
 +        if let status = status(line) { recorder?.detail(status) }
 +        if line.contains("\"event\": \"step\"") { InstallerLog.record(.progress, line) }
++        // Why it stopped, or that a download had to go on again: without these the log only says "status 1".
++        if line.contains("\"event\": \"error\"") { InstallerLog.record(.error, line) }
++        if line.contains("\"event\": \"retry\"") { InstallerLog.record(.debug, line) }
 +      }
 +      let collected = BoundedStandardErrorCollector(limit: 16_384)
 +      try lines.start(reading: output.fileHandleForReading)
@@ -2128,10 +2131,10 @@ index 0000000..472f874
 +}
 diff --git a/macOS/Sources/InquilineNative/ContentView.swift b/macOS/Sources/InquilineNative/ContentView.swift
 new file mode 100644
-index 0000000..1d89bd1
+index 0000000..a3153bb
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/ContentView.swift
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,442 @@
 +import AuroraInstallerUXCore
 +import SwiftUI
 +
@@ -2140,6 +2143,7 @@ index 0000000..1d89bd1
 +  @ObservedObject var updates: AppUpdates
 +  @State private var confirmInstall = false
 +  @State private var password = ""
++  @State private var reporting = false
 +
 +  private var android: InstalledAndroid? { model.android }
 +  /// The installation's list, from the first check to the restart.
@@ -2180,6 +2184,7 @@ index 0000000..1d89bd1
 +    .scrollDisabled(true)
 +    .fixedSize(horizontal: false, vertical: true)
 +    .task { await model.start() }
++    .sheet(isPresented: $reporting) { ReportView(androidHere: present) }
 +    .onReceive(
 +      NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
 +    ) { _ in Task { await model.returned() } }
@@ -2520,6 +2525,9 @@ index 0000000..1d89bd1
 +        )
 +        if let version = updates.available { Text("Version \(version) is available") }
 +      }
++      LabeledContent("Something doesn't work?") {
++        Button("Report a Problem…") { reporting = true }.disabled(model.busy || model.driverStep != .waiting)
++      }
 +      // The author's GitHub Sponsors page, in the browser (the same one Inquiline opens).
 +      LabeledContent("Support development") {
 +        Button("Sponsor…") {
@@ -2571,10 +2579,10 @@ index 0000000..1d89bd1
 +}
 diff --git a/macOS/Sources/InquilineNative/Engine.swift b/macOS/Sources/InquilineNative/Engine.swift
 new file mode 100644
-index 0000000..7d08e37
+index 0000000..32365db
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/Engine.swift
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,204 @@
 +import Foundation
 +
 +/// Our own engine, packed in the signed package for Aurora's installer, which runs it for an installation.
@@ -2623,6 +2631,82 @@ index 0000000..7d08e37
 +
 +    private static func quoted(_ s: String) -> String {
 +        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
++    }
++
++    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
++
++    /// Only what makes a report, out of the package; in a folder of its own. No password yet.
++    static func unpackReporter() throws -> URL {
++        guard let package else { throw Failure("This copy of Inquiline Native is damaged. Download it again.") }
++        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("inquiline-reporter-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
++        let r = run("/bin/bash", ["-c", "set -o pipefail; unzip -p \(q(package.path)) android/engine.tar.xz | " +
++            "tar -xJof - -C \(q(folder.path)) ./python ./core ./kit/version.json"])
++        guard r.status == 0 else {
++            try? FileManager.default.removeItem(at: folder)
++            throw Failure("The report could not be made.")
++        }
++        return folder
++    }
++
++    /// Copies the 32 MiB where Android's messages are, and the installation service's own notes, into a new folder of the
++    /// person's. They lie where only an administrator can read, so macOS asks for the password; nil when that was cancelled.
++    static func copyMessages() throws -> URL? {
++        var parts: [String] = []
++        let disks = InstalledAndroid.plist("/usr/sbin/diskutil", ["list", "-plist", "internal", "physical"])?["AllDisksAndPartitions"] as? [[String: Any]] ?? []
++        for case let part as [String: Any] in disks.flatMap({ $0["Partitions"] as? [Any] ?? [] }) {
++            guard let device = part["DeviceIdentifier"] as? String,
++                  ["Linux Filesystem", "B6FA30DA-92D2-4A9A-96F1-871EC6486200"].contains(part["Content"] as? String) else { continue }
++            // Installed by 0.1 or 0.2, it is a partition of its own; since then it lies in the table of one large partition.
++            let name = InstalledAndroid.plist("/usr/sbin/diskutil", ["info", "-plist", device])?["IORegistryEntryName"] as? String
++            parts.append(name == "recovery_a" ? device : device + ":table")
++        }
++        let script = "PARTS=\(q(parts.joined(separator: " "))); OWNER=\(getuid())\n" + #"""
++umask 077; R=$(mktemp -d /private/var/tmp/inquiline-report.XXXXXX) || exit 9
++for P in $PARTS; do
++  A=0
++  case $P in *:table) P=${P%:table}
++    H=$(dd if=/dev/r$P bs=16384 count=1 2>/dev/null | xxd -p | tr -d '[:space:]'); T=${H#*7265636f766572795f61$(printf %052d 0)}
++    [ "$T" = "$H" ] && continue
++    L=${T:32:16}; B=; for I in 14 12 10 8 6 4 2 0; do B=$B${L:$I:2}; done; A=$((16#$B / 1048576));;
++  esac
++  dd if=/dev/r$P of=$R/recovery_a bs=1048576 skip=$A count=32 2>/dev/null && break
++done
++cp -RP /private/var/db/org.inquiline.native/diagnostics $R/ 2>/dev/null
++chown -Rh $OWNER $R; echo $R
++"""#
++        let r = run("/usr/bin/osascript", ["-e", "do shell script \(quoted("/bin/bash -c " + q(script))) with prompt " +
++            "\"Inquiline Native reads Android's messages for the report. Nothing is sent yet.\" with administrator privileges"])
++        if r.errors.contains("(-128)") { return nil }
++        guard r.status == 0, r.output.hasPrefix("/private/var/tmp/inquiline-report.") else {
++            throw Failure("Android's messages could not be read.")
++        }
++        return URL(fileURLWithPath: r.output, isDirectory: true)
++    }
++
++    /// Writes the report into `folder`, from what was copied.
++    static func makeReport(reporter: URL, note: String, copied: URL?, in folder: URL) throws {
++        let text = folder.appendingPathComponent("note")
++        try Data(note.utf8).write(to: text)
++        let home = FileManager.default.homeDirectoryForCurrentUser
++        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
++        let r = run(reporter.appendingPathComponent("python/bin/python3").path, [
++            "-I", "-B", reporter.appendingPathComponent("core/run.py").path, "--json", "report", "--out", folder.path,
++            "--app", "\(version) (\(build))", "--logs", home.appendingPathComponent("Library/Logs/Inquiline Native").path,
++            "--home", home.path, "--note", text.path] + (copied.map { ["--copied", $0.path] } ?? []))
++        guard r.status == 0 else { throw Failure("The report could not be made.") }
++    }
++
++    private static func run(_ tool: String, _ arguments: [String]) -> (status: Int32, output: String, errors: String) {
++        let p = Process(), out = Pipe(), errors = FileManager.default.temporaryDirectory.appendingPathComponent("inquiline-\(UUID().uuidString)")
++        FileManager.default.createFile(atPath: errors.path, contents: nil)
++        defer { try? FileManager.default.removeItem(at: errors) }
++        p.executableURL = URL(fileURLWithPath: tool); p.arguments = arguments
++        p.standardOutput = out; p.standardError = try? FileHandle(forWritingTo: errors)
++        guard (try? p.run()) != nil else { return (-1, "", "") }
++        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
++        p.waitUntilExit()
++        return (p.terminationStatus, text.trimmingCharacters(in: .whitespacesAndNewlines), (try? String(contentsOf: errors, encoding: .utf8)) ?? "")
 +    }
 +
 +    static func updateStatus() -> Status? {
@@ -3558,6 +3642,197 @@ index 0000000..8c8562d
 +    fileprivate var name: String { String(String(describing: self).prefix { $0 != "(" }) }
 +  }
 +#endif
+diff --git a/macOS/Sources/InquilineNative/ReportView.swift b/macOS/Sources/InquilineNative/ReportView.swift
+new file mode 100644
+index 0000000..2233a02
+--- /dev/null
++++ b/macOS/Sources/InquilineNative/ReportView.swift
+@@ -0,0 +1,185 @@
++import AppKit
++import SwiftUI
++
++/// "Report a Problem…": collects what Android, the installer and this Mac say, shows it, and sends it only when asked.
++@MainActor @Observable
++final class Report {
++  enum Phase: Equatable {
++    case writing
++    case collecting
++    case ready(bytes: Int64)
++    case sending(bytes: Int64)
++    case sent(code: String)
++  }
++  private(set) var phase = Phase.writing
++  private(set) var error: String?
++  var note = ""
++  private var folder: URL?
++
++  static let server = URL(string: "https://inquiline-report.together-signal-x7k2.workers.dev/report")!
++
++  /// Unpacks what it needs while the person writes, so that nothing is left to wait for after the password.
++  private var reporter: Task<URL, any Error>?
++
++  func prepare() {
++    guard reporter == nil else { return }
++    reporter = Task.detached { try Engine.unpackReporter() }
++  }
++
++  static let issues = URL(string: "https://github.com/inquiline-app/inquiline-native/issues/new")!
++
++  func collect(androidHere: Bool) {
++    prepare()
++    guard let reporter else { return }
++    phase = .collecting
++    error = nil
++    let note = note
++    Task {
++      do {
++        let made = try await Task.detached { () -> URL? in
++          let files = FileManager.default
++          let copied = androidHere ? try Engine.copyMessages() : nil
++          if androidHere, copied == nil { return nil }
++          defer { if let copied { try? files.removeItem(at: copied) } }
++          let folder = files.temporaryDirectory.appendingPathComponent("inquiline-report-\(UUID().uuidString)")
++          try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
++          do {
++            try Engine.makeReport(reporter: try await reporter.value, note: note, copied: copied, in: folder)
++          } catch {
++            try? files.removeItem(at: folder)
++            throw error
++          }
++          return folder
++        }.value
++        guard let made else { phase = .writing; return }  // the password was cancelled
++        folder = made
++        let size = try FileManager.default.attributesOfItem(atPath: archive(made).path)[.size] as? NSNumber
++        phase = .ready(bytes: size?.int64Value ?? 0)
++      } catch {
++        self.reporter = nil
++        self.error = error.localizedDescription
++        phase = .writing
++      }
++    }
++  }
++
++  func show() {
++    guard let folder else { return }
++    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.appendingPathComponent("Inquiline Report").path)
++  }
++
++  func send() {
++    guard let folder, case .ready(let bytes) = phase else { return }
++    phase = .sending(bytes: bytes)
++    error = nil
++    Task {
++      do {
++        var request = URLRequest(url: Self.server)
++        request.httpMethod = "POST"
++        request.timeoutInterval = 300
++        request.setValue("application/x-xz", forHTTPHeaderField: "Content-Type")
++        request.setValue("Inquiline Native \(Engine.version)", forHTTPHeaderField: "User-Agent")
++        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: archive(folder))
++        let answer = try? JSONDecoder().decode([String: String].self, from: data)
++        guard (response as? HTTPURLResponse)?.statusCode == 200, let code = answer?["code"] else {
++          throw Failure(answer?["error"] ?? "The report could not be sent. Try again later.")
++        }
++        phase = .sent(code: code)
++      } catch {
++        self.error = error.localizedDescription
++        phase = .ready(bytes: bytes)
++      }
++    }
++  }
++
++  /// Nothing of a report stays on the Mac.
++  func discard() {
++    if let folder { try? FileManager.default.removeItem(at: folder) }
++    folder = nil
++    if let reporter { Task.detached { if let made = try? await reporter.value { try? FileManager.default.removeItem(at: made) } } }
++    reporter = nil
++  }
++
++  private func archive(_ folder: URL) -> URL { folder.appendingPathComponent("report.tar.xz") }
++}
++
++struct ReportView: View {
++  @State private var report = Report()
++  let androidHere: Bool
++  @Environment(\.dismiss) private var dismiss
++
++  var body: some View {
++    VStack(alignment: .leading, spacing: 12) {
++      Text(title).font(.headline)
++      switch report.phase {
++      case .writing, .collecting:
++        Text("What happened, and what were you doing just before?")
++        TextEditor(text: $report.note)
++          .font(.body).frame(height: 90)
++          .overlay(RoundedRectangle(cornerRadius: 5).stroke(.separator))
++          .disabled(report.phase == .collecting)
++        small(
++          "The report has the messages of Android and the installer, and this Mac's model and disk layout. Email addresses, network and account names, addresses, places and serial numbers are taken out. You can read it before you send it."
++            + (androidHere ? " macOS asks for your password to read Android's messages." : ""))
++      case .ready(let bytes), .sending(let bytes):
++        Text("The report is ready (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))).")
++        small("Only the developer of Inquiline Native can read it. It is deleted after 30 days.")
++      case .sent(let code):
++        HStack {
++          Text(code).font(.title2.monospaced()).textSelection(.enabled)
++          Button("Copy") {
++            NSPasteboard.general.clearContents()
++            NSPasteboard.general.setString(code, forType: .string)
++          }
++        }
++        small("If you write about this problem on GitHub or Reddit, add this code. It lets the developer find your report.")
++      }
++      if let error = report.error { Text(error).foregroundStyle(.secondary) }
++      HStack {
++        if case .ready = report.phase { Button("Show Files") { report.show() } }
++        if report.phase == .writing {
++          Button("or GitHub Issue…") { NSWorkspace.shared.open(Report.issues) }
++        }
++        Spacer()
++        if working { ProgressView().controlSize(.small) }
++        buttons
++      }
++    }
++    .padding(20)
++    .frame(width: 440)
++    .interactiveDismissDisabled(working)
++    .onAppear { report.prepare() }
++    .onDisappear { report.discard() }
++  }
++
++  private var title: String {
++    if case .sent = report.phase { return "Report sent. Thank you!" }
++    return "Report a Problem"
++  }
++
++  private var working: Bool {
++    switch report.phase {
++    case .collecting, .sending: true
++    default: false
++    }
++  }
++
++  @ViewBuilder private var buttons: some View {
++    if case .sent = report.phase {
++      Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
++    } else {
++      Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
++      if case .ready = report.phase {
++        Button("Send") { report.send() }.buttonStyle(.borderedProminent)
++      } else {
++        Button("Continue") { report.collect(androidHere: androidHere) }
++          .buttonStyle(.borderedProminent)
++          .disabled(working || report.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++      }
++    }
++  }
++
++  private func small(_ text: String) -> some View {
++    Text(text).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
++  }
++}
 diff --git a/macOS/Sources/InquilineNative/Updates.swift b/macOS/Sources/InquilineNative/Updates.swift
 new file mode 100644
 index 0000000..10d7706

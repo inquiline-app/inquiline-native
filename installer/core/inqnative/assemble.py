@@ -37,8 +37,8 @@ def wifi_board():
 def mac_files(fw, board=None):
     """{place in the kit's guest folder: linux name} of this Mac's own files in the firmware package.
     No list of Macs: the radio files carry the module's name, and the installer gathered the rest for this Mac."""
-    # Macs with Apple's own radio chip (N1) have one file for Wi-Fi and Bluetooth, and no Broadcom module.
-    own = any(re.fullmatch(r"apple/centauri/[a-z0-9]+-ftab\.bin", n) for n in fw)
+    # Macs with Apple's own radio chip (N1) have one file for Wi-Fi and Bluetooth, MacBook Neo has MediaTek's: no Broadcom module.
+    own = any(re.fullmatch(r"apple/centauri/[a-z0-9]+-ftab\.bin|mediatek/.+", n) for n in fw)
     board = None if own else board or wifi_board()
     out = {}
     for name in sorted(fw):
@@ -47,6 +47,8 @@ def mac_files(fw, board=None):
             out[("gbhci" if n.startswith("brcmbt") else "gbnet") + "/firmware/" + n] = name
         elif name.startswith("apple/") and not name.startswith(f"apple/{speaker.FOLDER}/"):   # that one: speaker.py
             out[name] = name
+        elif name.startswith("mediatek/"):
+            out["gbnet/linux/" + name] = name
     if own:
         return out
     if not any(d.startswith("gbnet/") for d in out) or not any(d.startswith("gbhci/") for d in out):

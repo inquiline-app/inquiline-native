@@ -1,4 +1,4 @@
-; Inquiline Native: SELinux additions for the MacBook Air M2 (J415).
+; Inquiline Native: SELinux additions for Apple silicon Macs.
 ; Appended to the Googlebook vendor policy (vendor_sepolicy.cil) and compiled with the
 ; platform policy exactly as init does (secilc), see sepolicy.sh.
 
@@ -8,6 +8,8 @@
 (allow priv_app_36 hal_graphics_allocator_default (memfd_file (read write map getattr)))
 ; init starts the allocator; without noatsecure the linker ignores its LD_PRELOAD.
 (allow init hal_graphics_allocator_default (process (noatsecure)))
+; Likewise the video service, whose Codec2 libraries are its own (LD_LIBRARY_PATH).
+(allow init mediacodec (process (noatsecure)))
 ; The composer sets the panel backlight through sysfs.
 (allow hal_graphics_composer_default sysfs_gpu (file (read write open getattr)))
 
@@ -18,16 +20,23 @@
 (allow hal_bluetooth_default vendor_data_file (lnk_file (read)))
 (allow hal_bluetooth_default devpts (chr_file (read write open ioctl getattr)))
 
-; genfscon paths are prefixes: this policy has genfs_seclabel_wildcard, which adds the "*".
+; This policy has genfs_seclabel_wildcard: genfscon paths are patterns and end with an added "*".
+; So a device is named by what it is; its address, different on each chip, is never written here.
+; Graphics processor, display controller and their DRM devices (Google's type for its own GPU).
+(genfscon sysfs "/devices/platform/*.gpu" (u object_r sysfs_gpu ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*.dcp" (u object_r sysfs_gpu ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*display-subsystem" (u object_r sysfs_gpu ((s0) (s0))))
+; Built-in keyboard: Android reads the HID country code to pick the keyboard layout itself.
+(genfscon sysfs "/devices/platform/*/country" (u object_r sysfs_touch ((s0) (s0))))
 ; Keyboard backlight: a PWM LED outside any input device, labelled like other LEDs;
 ; system_server's keyboard backlight control reads and sets it.
-(genfscon sysfs "/devices/platform/led-controller/leds" (u object_r sysfs_leds ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*led-controller/leds" (u object_r sysfs_leds ((s0) (s0))))
 (allow system_server sysfs_leds (file (read write open getattr)))
 (allow system_server sysfs_leds (dir (search read open getattr)))
 (allow system_server sysfs_leds (lnk_file (read getattr)))
 
 ; Battery (asahi macsmc-power) gets the label Android gives a phone's battery.
-(genfscon sysfs "/devices/platform/soc/23e400000.smc/macsmc-power/power_supply" (u object_r vendor_sysfs_battery_supply ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*.smc/macsmc-power/power_supply" (u object_r vendor_sysfs_battery_supply ((s0) (s0))))
 
 ; Charge limit HAL (vendor.inquiline.charge-control): its own domain, with the rights the stock
 ; Qualcomm charge-control HAL has for the same interface; it writes the battery's
@@ -53,15 +62,15 @@
 (allow hal_inquiline_charge vendor_sysfs_battery_supply (dir (search)))
 (allow hal_inquiline_charge vendor_sysfs_battery_supply (file (read write open getattr)))
 
-; Ambient light and lid angle sensors (asahi AOP IIO drivers on the M2 SoC). The sensors HAL
+; Ambient light and lid angle sensors (AOP IIO drivers). The sensors HAL
 ; (sensors.inquiline in the multihal) finds them through /sys/bus/iio/devices, whose entries
 ; are sysfs symlinks.
-(genfscon sysfs "/devices/platform/soc/24ac00000.aop/als" (u object_r sysfs_iio_devices ((s0) (s0))))
-(genfscon sysfs "/devices/platform/soc/24ac00000.aop/las" (u object_r sysfs_iio_devices ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*.aop/als" (u object_r sysfs_iio_devices ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*.aop/las" (u object_r sysfs_iio_devices ((s0) (s0))))
 ; Accelerometer and gyroscope: read from /dev/iio:deviceN (iio_device); the HAL sets the rate
 ; and enables the buffer in sysfs.
-(genfscon sysfs "/devices/platform/soc/24ac00000.aop/accel" (u object_r sysfs_iio_devices ((s0) (s0))))
-(genfscon sysfs "/devices/platform/soc/24ac00000.aop/gyro" (u object_r sysfs_iio_devices ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*.aop/accel" (u object_r sysfs_iio_devices ((s0) (s0))))
+(genfscon sysfs "/devices/platform/*.aop/gyro" (u object_r sysfs_iio_devices ((s0) (s0))))
 (allow hal_sensors_default sysfs_iio_devices (file (write)))
 (allow hal_sensors_default sysfs (lnk_file (read getattr)))
 ; The vendor init file points /dev/tpm0 at /dev/null during post-fs (no security chip on a
@@ -93,7 +102,113 @@
 (allow inquiline_gbhci vendor_data_file (lnk_file (create read getattr unlink)))
 (allow inquiline_gbhci kmsg_device (chr_file (write open getattr)))
 
+; Macs without a lid (inq-lid): reads what the power/lid input device can do, adds an open lid switch.
+(type inquiline_lid)
+(roletype object_r inquiline_lid)
+(type inquiline_lid_exec)
+(roletype object_r inquiline_lid_exec)
+(typeattributeset domain (inquiline_lid))
+(typeattributeset file_type (inquiline_lid_exec))
+(typeattributeset exec_type (inquiline_lid_exec))
+(typeattributeset vendor_file_type (inquiline_lid_exec))
+(allow init inquiline_lid_exec (file (read getattr map execute open)))
+(allow init inquiline_lid (process (transition siginh rlimitinh)))
+(dontaudit init inquiline_lid (process (noatsecure)))
+(allow inquiline_lid inquiline_lid_exec (file (read getattr map execute open entrypoint)))
+(typetransition init inquiline_lid_exec process inquiline_lid)
+(allow inquiline_lid input_device (dir (search read open getattr watch)))
+(allow inquiline_lid input_device (chr_file (read open ioctl getattr)))
+(allow inquiline_lid uhid_device (chr_file (write open ioctl getattr)))
+
+; Speakers (inq-speakerguard, speakerguardd): the administrator the kernel lends the speakers to.
+; It tests the wiring once (sound card, the amplifiers' registers in debugfs), keeps the result in
+; /data/vendor/speakerguardd, and shares /dev/speakerguardd with the audio HAL that plays.
+(type inquiline_speaker)
+(roletype object_r inquiline_speaker)
+(type inquiline_speaker_exec)
+(roletype object_r inquiline_speaker_exec)
+(type inquiline_speaker_run)
+(roletype object_r inquiline_speaker_run)
+(typeattributeset domain (inquiline_speaker))
+(typeattributeset file_type (inquiline_speaker_exec inquiline_speaker_run))
+(typeattributeset exec_type (inquiline_speaker_exec))
+(typeattributeset vendor_file_type (inquiline_speaker_exec))
+(allow init inquiline_speaker_exec (file (read getattr map execute open)))
+(allow init inquiline_speaker (process (transition siginh rlimitinh)))
+(dontaudit init inquiline_speaker (process (noatsecure)))
+(allow inquiline_speaker inquiline_speaker_exec (file (read getattr map execute execute_no_trans open entrypoint)))
+(typetransition init inquiline_speaker_exec process inquiline_speaker)
+(allow inquiline_speaker self (capability (sys_admin sys_nice ipc_lock chown fowner fsetid)))
+(allow inquiline_speaker self (process (setsched getsched setrlimit)))
+(allow inquiline_speaker audio_device (dir (search read open getattr)))
+(allow inquiline_speaker audio_device (chr_file (read write open ioctl getattr map)))
+(allow inquiline_speaker kmsg_device (chr_file (write open getattr)))
+(allow inquiline_speaker vendor_configs_file (dir (search read open getattr)))
+(allow inquiline_speaker vendor_configs_file (file (read open getattr map)))
+(allow inquiline_speaker proc_asound (dir (search read open getattr)))
+(allow inquiline_speaker proc_asound (file (read open getattr)))
+(allow inquiline_speaker proc_asound (lnk_file (read getattr)))
+(allow inquiline_speaker proc (lnk_file (read getattr)))
+(allow inquiline_speaker proc (file (read open getattr)))
+(allow inquiline_speaker proc (dir (search read open getattr)))
+(allow inquiline_speaker proc_random (dir (search)))
+(allow inquiline_speaker proc_random (file (read open getattr)))
+(allow inquiline_speaker sysfs (dir (search read open getattr)))
+(allow inquiline_speaker sysfs (file (read open getattr)))
+(allow inquiline_speaker sysfs (lnk_file (read getattr)))
+; the amplifiers are found by the names in the device tree, which Google's policy labels on its own
+(allow inquiline_speaker vendor_sysfs_devicetree_soc (dir (search read open getattr)))
+(allow inquiline_speaker vendor_sysfs_devicetree_soc (file (read open getattr)))
+(allow inquiline_speaker vendor_sysfs_devicetree_soc (lnk_file (read getattr)))
+(dontaudit inquiline_speaker sysfs_gpu (dir (search)))
+(allow inquiline_speaker sysfs_suspend_stats (dir (search getattr)))
+(allow inquiline_speaker sysfs_suspend_stats (file (read open getattr)))
+(allow inquiline_speaker sysfs_devices_system_cpu (dir (search read open getattr)))
+(allow inquiline_speaker sysfs_devices_system_cpu (file (read open getattr)))
+(allow inquiline_speaker hal_audio_default (dir (search getattr)))
+(allow inquiline_speaker hal_audio_default (file (read open getattr)))
+; the amplifiers' registers: debugfs, mounted read-only in this program's own namespace
+(allow inquiline_speaker debugfs (filesystem (mount unmount getattr)))
+(allow inquiline_speaker debugfs (dir (search read open getattr)))
+(allow inquiline_speaker debugfs (file (read open getattr)))
+(allow inquiline_speaker rootfs (dir (mounton)))
+(allow inquiline_speaker inquiline_speaker_run (dir (search read write open getattr setattr add_name remove_name create rmdir mounton watch)))
+(allow inquiline_speaker inquiline_speaker_run (file (create read write open getattr setattr map unlink rename append)))
+(allow inquiline_speaker system_data_root_file (dir (search)))
+(allow inquiline_speaker vendor_data_file (dir (search read write open getattr add_name remove_name)))
+(allow inquiline_speaker vendor_data_file (file (create read write open getattr setattr unlink rename)))
+(allow inquiline_speaker_run tmpfs (filesystem (associate)))
+(allow inquiline_speaker_run device (filesystem (associate)))
+(allow init inquiline_speaker_run (dir (create search getattr setattr open read relabelto)))
+(allow vendor_init inquiline_speaker_run (dir (create search getattr setattr open read relabelto)))
+(allow vendor_init device (dir (search write add_name create relabelfrom getattr)))
+(allow hal_audio_default device (dir (getattr read open watch)))
+(allow hal_audio_default inquiline_speaker_run (dir (search read write open getattr add_name remove_name watch)))
+(allow hal_audio_default inquiline_speaker_run (file (create read write open getattr setattr map unlink rename)))
+
 ; Boot log (inqinit): its child process keeps copying kernel messages to the unused recovery_a
 ; partition after this policy is loaded. It runs as "kernel", with both devices already open.
 (allow kernel device (chr_file (read)))
 (allow kernel device (blk_file (write)))
+
+; Recorder (inq-recorder): keeps Android's and the kernel's messages in the same partition.
+(type inquiline_recorder)
+(roletype object_r inquiline_recorder)
+(type inquiline_recorder_exec)
+(roletype object_r inquiline_recorder_exec)
+(typeattributeset domain (inquiline_recorder))
+(typeattributeset file_type (inquiline_recorder_exec))
+(typeattributeset exec_type (inquiline_recorder_exec))
+(typeattributeset vendor_file_type (inquiline_recorder_exec))
+(allow init inquiline_recorder_exec (file (read getattr map execute open)))
+(allow init inquiline_recorder (process (transition siginh rlimitinh)))
+(dontaudit init inquiline_recorder (process (noatsecure)))
+(allow inquiline_recorder inquiline_recorder_exec (file (read getattr map execute open entrypoint)))
+(typetransition init inquiline_recorder_exec process inquiline_recorder)
+(allow inquiline_recorder self (capability2 (syslog)))
+(allow inquiline_recorder kernel (system (syslog_read)))
+(allow inquiline_recorder kmsg_device (chr_file (read open getattr)))
+(allow inquiline_recorder logdr_socket (sock_file (write)))
+(allow inquiline_recorder logd (unix_stream_socket (connectto)))
+(allow inquiline_recorder block_device (dir (search)))
+(allow inquiline_recorder recovery_block_device (blk_file (read write open getattr)))

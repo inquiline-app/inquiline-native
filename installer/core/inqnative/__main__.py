@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 """inqnative CLI. --json switches to one JSON event per line (read by the macOS app and Aurora's installer).
   system --root DEV --esp FOLDER   Android's part of an installation made by Aurora's installer
-  update --internal | --disk D     new drivers for the installed Android; its data stays"""
+  update --internal | --disk D     new drivers for the installed Android; its data stays
+  report --out FOLDER              what Android and the installer say, for "Report a Problem…"; only reads"""
 import argparse, subprocess, sys
 from pathlib import Path
-from . import events, google, installed, stream, system, update
+from . import events, google, installed, report, stream, system, update
 
 def test_source():
     """Test builds only (build.sh writes the note): Google's file from this Mac itself instead of from Google, so that a
@@ -32,10 +33,21 @@ def main():
     g.add_argument("--internal", action="store_true"); g.add_argument("--disk", help="test: an attached disk image, e.g. disk5")
     u.add_argument("--device-class", default=subprocess.run(["sysctl", "-n", "hw.target"], capture_output=True, text=True).stdout.strip().lower())
     u.add_argument("--installed", help="test: write the installed-version record here")
+    r = sub.add_parser("report")
+    r.add_argument("--out", required=True)
+    for n in ("--app", "--logs", "--home", "--note", "--copied"):
+        r.add_argument(n, default="" if n == "--app" else None)
     for p in (s, u):
         p.add_argument("--kit"); p.add_argument("--tools")
     a = ap.parse_args()
     events.JSON = a.json
+    if a.cmd == "report":
+        try:
+            report.run(a.out, a.app, a.logs, a.home, a.note, a.copied)
+            return 0
+        except Exception as e:
+            events.fail(str(e), error=type(e).__name__)
+            return 1
     kit, tools = a.kit or installed.engine() / "kit", a.tools or installed.engine() / "bin"
     try:
         if a.cmd == "update":

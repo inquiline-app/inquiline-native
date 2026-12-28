@@ -95,6 +95,7 @@ If you see “macOS needs to be reinstalled”, **don't reinstall anything**. Yo
   <p align="center"><img src="docs/images/install/10-restart.png" width="480" alt="The app shows “Android 17”, with a Restart to Android button"></p>
 - **To go back to macOS,** shut Android down and press the power button.
 - **To update,** open the app. New versions of the app carry new Mac drivers for Android, and **Update…** writes them. Your Android apps and data stay.
+- **If something doesn't work,** choose **Report a Problem…** in the app. It also works when Android crashes or doesn't start.
 - **To remove it,** choose **Remove…** in the app. Android and all its data are deleted, and the space goes back to macOS. Never remove it any other way: see [Remove Android](#remove-android).
 
 ### Remove Android
@@ -138,7 +139,9 @@ If you run it on a Mac from the second row, please [tell us how it went](https:/
 
 ## Privacy
 
-Inquiline Native collects nothing and has no account. The app connects to Google and Apple for the downloads, and to GitHub once a day to look for a new version. What Android itself sends to Google is up to Google and your settings in Android.
+Inquiline Native has no account and sends nothing about you on its own. The app connects to Google and Apple for the downloads, and to GitHub once a day to look for a new version. What Android itself sends to Google is up to Google and your settings in Android.
+
+**Report a Problem…** makes a report only when you ask, and sends it only when you press **Send**. It has the messages of Android and the installer, and your Mac's model and disk layout. The app takes out email addresses, names of networks and accounts, network addresses, places and serial numbers, and you can read the report before you send it. It goes to our server at Cloudflare, only the developer can read it, and it is deleted after 30 days. Until then these messages stay on your Mac, in a small unused part of Android's space where new ones replace the oldest. They aren't encrypted there.
 
 ## How it works
 

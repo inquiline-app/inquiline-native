@@ -1,0 +1,7 @@
+{
+  "name": "inquiline-report",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-01",
+  "kv_namespaces": [{ "binding": "REPORTS", "id": "ded71a00c4264c34ae80deaabca7efae" }],
+  "ratelimits": [{ "name": "REPORT_LIMIT", "namespace_id": "1002", "simple": { "limit": 3, "period": 60 } }]
+}

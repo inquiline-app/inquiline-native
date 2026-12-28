@@ -87,6 +87,8 @@ on post-fs-data
  for f in sorted(AF.rglob('*')):
   if f.is_file():add('firmware/apple/'+f.relative_to(AF).as_posix(),f.read_bytes(),'vendor_firmware_file')
  for f in sorted((G/'firmware').glob('*')):add('firmware/brcm/'+f.name,f.read_bytes(),'vendor_firmware_file')
+ for f in sorted((G/'linux').rglob('*')):      # MacBook Neo's radio: the names the kernel asks for
+  if f.is_file():add('firmware/'+f.relative_to(G/'linux').as_posix(),f.read_bytes(),'vendor_firmware_file')
  add('etc/init/macbook.rc',b'''# The Qualcomm Wi-Fi HAL switches its driver on by writing to /dev/wlan; brcmfmac needs no switch.
 on early-boot
     symlink /dev/null /dev/wlan
@@ -124,6 +126,19 @@ on early-init
     user uhid
     group uhid input
     oneshot
+''','vendor_configs_file')
+ # Recorder: Android's and the kernel's messages, compressed, in the unused recovery_a partition, the newest
+ # over the oldest. macOS reads them there when Android does not start any more. Nothing leaves the Mac.
+ add('bin/inq-recorder',(GUEST/'recorder'/'inq-recorder').read_bytes(),'inquiline_recorder_exec',0o755)
+ add('etc/init/inq-recorder.rc',b'''service vendor.inq-recorder /vendor/bin/inq-recorder /dev/block/by-name/recovery_a
+    user root
+    group root log
+    capabilities SYSLOG
+    task_profiles ServiceCapacityLow
+    disabled
+
+on post-fs
+    start vendor.inq-recorder
 ''','vendor_configs_file')
  # Speakers: Aurora Silicon's speakerguardd holds them (boot/speaker). This Mac's description comes
  # from the installer (inqnative/speaker.py); without one the speakers stay off, the rest works.
@@ -202,5 +217,5 @@ on post-fs-data
  lines += ['# This Mac.']+[k+'='+v for k,v in props.items()]
  add('build.prop',('\n'.join(lines)+'\n').encode(),'vendor_file',0o600)
  contexts=original('etc/selinux/vendor_file_contexts')+b'\n/dev/dri/card[0-9]+ u:object_r:gpu_device:s0\n'
- contexts+=b'/vendor/bin/hw/vendor\\.inquiline\\.charge-control u:object_r:hal_inquiline_charge_exec:s0\n/vendor/bin/gbhci u:object_r:inquiline_gbhci_exec:s0\n/vendor/bin/inq-lid u:object_r:inquiline_lid_exec:s0\n/vendor/bin/(inq-speakerguard|speakerguardd) u:object_r:inquiline_speaker_exec:s0\n/dev/speakerguardd(/.*)? u:object_r:inquiline_speaker_run:s0\n'
+ contexts+=b'/vendor/bin/hw/vendor\\.inquiline\\.charge-control u:object_r:hal_inquiline_charge_exec:s0\n/vendor/bin/gbhci u:object_r:inquiline_gbhci_exec:s0\n/vendor/bin/inq-lid u:object_r:inquiline_lid_exec:s0\n/vendor/bin/inq-recorder u:object_r:inquiline_recorder_exec:s0\n/dev/block/by-name/recovery_a u:object_r:recovery_block_device:s0\n/vendor/bin/(inq-speakerguard|speakerguardd) u:object_r:inquiline_speaker_exec:s0\n/dev/speakerguardd(/.*)? u:object_r:inquiline_speaker_run:s0\n'
  add('etc/selinux/vendor_file_contexts',contexts,'vendor_configs_file')

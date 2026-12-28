@@ -131,9 +131,10 @@ static int show(int fd, const char *disk, const struct layout *l) {
 #ifdef __linux__
 // Boot log: kernel messages are copied, as they come, into "recovery_a", a partition Google's image
 // leaves empty and Android on this Mac never uses, so macOS can read why a start failed even with no
-// screen (sudo dd if=/dev/rdisk0sN). It keeps the last two starts, 16 MiB each: "INQLOG02 <number>".
+// screen (sudo dd if=/dev/rdisk0sN). It keeps the last two starts, 4 MiB each: "INQLOG02 <number>".
+// Behind them, inq-recorder keeps what Android itself says.
 // A child process keeps running after PID 1 becomes Android's init. Nothing leaves the Mac.
-#define LOG_LEN (16u << 20)
+#define LOG_LEN (4u << 20)
 #define LOG_SLOTS 2
 
 static uint64_t log_start(int fd, const struct layout *l) {   // byte offset of recovery_a on the disk, 0: none
