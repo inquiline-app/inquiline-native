@@ -17,7 +17,7 @@ def apply(add,original,raw):
  add('etc/thermal_info_mac.json',config(heat).encode(),'vendor_configs_file')
  # The service does not start if a sensor of its file is missing, so the script that links the kernel's sensors
  # for it names our file only when they are all there.
- n='bin/thermal_symlinks';m=metadata(raw,'/'+n);b=original(n).decode();last='setprop vendor.thermal.link_ready 1'
+ n='bin/thermal_symlinks_desktop';m=metadata(raw,'/'+n);b=original(n).decode();last='setprop vendor.thermal.link_ready 1'
  assert b.count(last)==1
  there=' && '.join(f'[ -L /dev/thermal/tz-by-name/{z} ]' for z in heat['zones'])
  add(n,b.replace(last,f'if {there}; then setprop vendor.thermal.config thermal_info_mac.json; fi\n{last}').encode(),m['xattrs']['security.selinux'].decode().split(':')[2],m['mode']&0o7777)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Driver update: gives an installed Android the drivers of this app's kit. Android's apps and data stay.
 
-Nothing is downloaded and Recovery is not needed. The vendor partition is rebuilt from Google's
+Recovery is not needed, and nothing is downloaded unless this app has a newer Android from Google (upgrade.py). The vendor partition is rebuilt from Google's
 original, which stays inside super (vendor.py), with this Mac's own firmware, which the install left
 on the ESP. The new vendor goes into unused space and the startup files next to the old ones; only
 when all of it is on the disk are both switched over, so an interrupted update leaves the old
@@ -10,9 +10,9 @@ changing it would need Recovery.
 """
 import os, shutil, sys, tempfile
 from pathlib import Path
-from . import assemble, boot, disk, events, installed as inst, layout, speaker, vendor
+from . import assemble, boot, disk, events, installed as inst, layout, speaker, upgrade, vendor
 
-NEEDED = ("super", "init_boot_a", "vendor_boot_a")
+NEEDED = upgrade.SYSTEM
 
 class UpdateError(Exception):
     pass
@@ -50,18 +50,19 @@ def _mount_ours(esps):
     """The ESP the install made."""
     for e in esps:
         mnt = disk.mount(e)
-        if any(os.path.exists(f"{mnt}/{n}") for n in (boot.ENTRY_FILE, "inquiline.env")) and os.path.exists(f"{mnt}/vendorfw/firmware.tar"):
+        if any(os.path.exists(f"{mnt}/{n}") for n in (boot.ENTRY_FILE, upgrade.SET_ASIDE, "inquiline.env")) and os.path.exists(f"{mnt}/vendorfw/firmware.tar"):
             return e, mnt
         disk.unmount(e)
     raise UpdateError("Android's startup partition was not found.")
 
-def _read_all(where):
-    dev, off, size = where
+def _read_all(where, size=None):
+    dev, off, whole = where
+    size = size or whole
     with open(f"/dev/r{dev}", "rb", buffering=0) as f:
         f.seek(off)
         return f.read(size)
 
-def run(whole, kit, tools, device_class, installed=None):
+def run(whole, kit, tools, device_class, installed=None, src=None, folder=upgrade.FOLDER):
     if whole is None:
         if os.environ.get("INQ_ALLOW_REAL_DISK") != "1" or os.geteuid() != 0:
             raise PermissionError("refusing to touch the internal disk (needs root and INQ_ALLOW_REAL_DISK=1)")
@@ -76,6 +77,11 @@ def run(whole, kit, tools, device_class, installed=None):
             events.step("firmware")
             fw = boot.firmware_files(f"{mnt}/vendorfw")
             mine = assemble.mac_files(fw)
+            newer = upgrade.needed(lambda n, size: _read_all(parts[n], -(-size // 4096) * 4096)[:size], mnt)
+            if newer:
+                events.step("download")
+                upgrade.write(upgrade.fetch(folder, src=src), parts, mnt, lambda d: open(f"/dev/r{d}", "r+b", buffering=0),
+                              before=lambda: inst.updating(installed))
             with open(f"/dev/r{sup}", "r+b", buffering=0) as f:
                 vendor.repair(f, base)
                 stock = work / "vendor_a.erofs"
@@ -95,8 +101,10 @@ def run(whole, kit, tools, device_class, installed=None):
                 vendor.write(f, base, size, built, before_switch=lambda: boot.stage_esp(mnt, files))
             events.step("esp")
             boot.commit_esp(mnt, files)
+            upgrade.back(mnt)
             boot.keep_speakers(work / "vendorfw", mnt)
     finally:
         disk.unmount(esp)
     inst.record(kit, installed)
+    upgrade.clean(folder)
     events.emit("done")

@@ -33,6 +33,7 @@ def main():
     g.add_argument("--internal", action="store_true"); g.add_argument("--disk", help="test: an attached disk image, e.g. disk5")
     u.add_argument("--device-class", default=subprocess.run(["sysctl", "-n", "hw.target"], capture_output=True, text=True).stdout.strip().lower())
     u.add_argument("--installed", help="test: write the installed-version record here")
+    u.add_argument("--folder", help="test: download here")
     r = sub.add_parser("report")
     r.add_argument("--out", required=True)
     for n in ("--app", "--logs", "--home", "--note", "--copied"):
@@ -51,7 +52,7 @@ def main():
     kit, tools = a.kit or installed.engine() / "kit", a.tools or installed.engine() / "bin"
     try:
         if a.cmd == "update":
-            update.run(None if a.internal else a.disk, kit, tools, a.device_class, a.installed)
+            update.run(None if a.internal else a.disk, kit, tools, a.device_class, a.installed, src=test_source(), **({"folder": a.folder} if a.folder else {}))
             return 0
         system.fill(a.root, a.esp, kit, tools, src=stream.FileSource(a.zip) if a.zip else test_source())
         if a.record:

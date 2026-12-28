@@ -2131,10 +2131,10 @@ index 0000000..472f874
 +}
 diff --git a/macOS/Sources/InquilineNative/ContentView.swift b/macOS/Sources/InquilineNative/ContentView.swift
 new file mode 100644
-index 0000000..a3153bb
+index 0000000..83da001
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/ContentView.swift
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,447 @@
 +import AuroraInstallerUXCore
 +import SwiftUI
 +
@@ -2215,7 +2215,9 @@ index 0000000..a3153bb
 +      Button("Cancel", role: .cancel) {}
 +    } message: {
 +      Text(
-+        "Android gets the newer Mac drivers that came with this version of Inquiline Native. Your Android apps and data stay. It takes about a minute, and macOS asks for your password."
++        Kit.newAndroid
++          ? "Google has a newer Android. About 8 GB are downloaded, then Android and its Mac drivers are updated. Your Android apps and data stay, but have a backup of what matters to you. Android cannot go back to the older version afterwards.\n\nKeep the Mac on and plugged in. macOS asks for your password."
++          : "Android gets the newer Mac drivers that came with this version of Inquiline Native. Your Android apps and data stay. It takes about a minute, and macOS asks for your password."
 +      )
 +    }
 +    .alert("Remove Android?", isPresented: $model.askRemove) {
@@ -2510,7 +2512,10 @@ index 0000000..a3153bb
 +          .buttonStyle(.borderedProminent).disabled(model.removing)
 +      } label: {
 +        Text("Finish the update")
-+        Text("Android gets the new Mac drivers. Your apps and data stay.")
++        Text(
++          Kit.newAndroid
++            ? "Android gets Google's newer version and the new Mac drivers. Your apps and data stay."
++            : "Android gets the new Mac drivers. Your apps and data stay.")
 +      }
 +    }
 +  }
@@ -2579,10 +2584,10 @@ index 0000000..a3153bb
 +}
 diff --git a/macOS/Sources/InquilineNative/Engine.swift b/macOS/Sources/InquilineNative/Engine.swift
 new file mode 100644
-index 0000000..32365db
+index 0000000..5fb67f8
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/Engine.swift
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,208 @@
 +import Foundation
 +
 +/// Our own engine, packed in the signed package for Aurora's installer, which runs it for an installation.
@@ -2712,11 +2717,14 @@ index 0000000..32365db
 +    static func updateStatus() -> Status? {
 +        let alive = isRunning       // asked first: it may finish while its events are being read
 +        let r = status(events: updateEvents, log: updateLog, steps: [
-+            ("firmware", 0.00, "Preparing"), ("policy", 0.05, "Building the security policy"),
++            ("firmware", 0.00, "Preparing"), ("download", 0.00, "Downloading Android"), ("system", 0.00, "Writing Android"),
++            ("policy", 0.05, "Building the security policy"),
 +            ("speakers", 0.35, "Setting up the speakers"), ("vendor", 0.45, "Adding Mac drivers"), ("initrd", 0.70, "Preparing startup"),
 +            ("write-vendor", 0.75, "Writing drivers"), ("esp", 0.95, "Finishing")])
 +        // The Mac may have been switched off in the middle: then nothing runs any more.
-+        if case .running? = r, !alive { return .failed("The update was interrupted. Android still works; update again.") }
++        if case .running? = r, !alive { return .failed(Kit.unfinished
++                ? "The update was interrupted. Your apps and data are still there. Update again, then Android starts."
++                : "The update was interrupted. Android still works; update again.") }
 +        return r
 +    }
 +
@@ -2769,7 +2777,8 @@ index 0000000..32365db
 +                }
 +            case "progress":
 +                if let done = (j["done"] as? NSNumber)?.doubleValue, let total = (j["total"] as? NSNumber)?.doubleValue, total > 0 {
-+                    result = .running(0.05 + 0.8 * done / total, "Writing Android")
++                    let what = order.first(where: { $0.0 == j["step"] as? String })?.2 ?? "Writing Android"
++                    result = .running(done / total, "\(what), \(Int(100 * done / total))%")
 +                }
 +            case "done": result = .done
 +            case "error": result = .failed((j["message"] as? String) ?? "Error")
@@ -2870,10 +2879,10 @@ index 0000000..9074e11
 +}
 diff --git a/macOS/Sources/InquilineNative/Model.swift b/macOS/Sources/InquilineNative/Model.swift
 new file mode 100644
-index 0000000..1b1d17e
+index 0000000..1d80676
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/Model.swift
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,657 @@
 +import AppKit
 +import AuroraAppleInstallerTrustCore
 +import AuroraInstallerUXCore
@@ -3336,6 +3345,10 @@ index 0000000..1b1d17e
 +  /// Restarts into Android once; the start after that is macOS again.
 +  func restartToAndroid() {
 +    guard let device = android?.device else { return }
++    guard !Kit.unfinished else {
++      message = "Finish the update first. Android starts again after that, with your apps and data."
++      return
++    }
 +    restarting = true
 +    Task {
 +      defer { restarting = false }
@@ -3383,7 +3396,7 @@ index 0000000..1b1d17e
 +          driverStep = .waiting
 +          driverDetail = nil
 +          if case .failed(let why) = status {
-+            message = "Android was not updated.\n\n" + why
++            message = (Kit.unfinished ? "The update is not finished.\n\n" : "Android was not updated.\n\n") + why
 +          } else {
 +            message = "Android is updated. The new drivers are used the next time it starts."
 +          }
@@ -3835,16 +3848,17 @@ index 0000000..2233a02
 +}
 diff --git a/macOS/Sources/InquilineNative/Updates.swift b/macOS/Sources/InquilineNative/Updates.swift
 new file mode 100644
-index 0000000..10d7706
+index 0000000..fb84306
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/Updates.swift
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,87 @@
 +import Foundation
 +import Sparkle
 +
 +// Updates come in two parts. Sparkle replaces the app itself. The app carries the Mac drivers for
 +// Android; when they are newer than the ones in the installed Android, the engine
-+// writes them ("inqnative update"): no download, no Recovery, Android's apps and data stay.
++// writes them ("inqnative update"): no Recovery, Android's apps and data stay. When this app was made for a
++// newer Android from Google, the same step downloads that first and writes it too.
 +
 +struct Kit: Equatable {
 +    let id: String, build: Int
@@ -3864,14 +3878,25 @@ index 0000000..10d7706
 +    static let bundled = Kit(json(Bundle.main.resourceURL!.appendingPathComponent("kit-version.json")))
 +
 +    /// Whether this app has newer drivers than the installed Android. An Android without a record was
-+    /// installed before updates existed. A record from a newer app (an old copy was opened) or for
-+    /// another Android version is left alone.
++    /// installed before updates existed. A record from a newer app (an old copy was opened) is left alone:
++    /// Android cannot go back to an older version without losing its data.
 +    static var updateReady: Bool {
 +        guard let mine = bundled else { return false }
-+        guard let r = json(URL(fileURLWithPath: "/Library/Application Support/Inquiline Native/installed.json")) else { return true }
-+        guard let theirs = Kit(r["kit"]) else { return true }
-+        if let a = r["android"] as? String, let b = mine.android, a != b { return false }
-+        return theirs.id != mine.id && mine.build >= theirs.build
++        guard let r = installed, let theirs = Kit(r["kit"]) else { return true }
++        return mine.build >= theirs.build && (theirs.id != mine.id || newAndroid || unfinished)
++    }
++
++    /// Whether the update also brings a newer Android from Google.
++    static var newAndroid: Bool {
++        guard let mine = bundled?.android else { return false }
++        return unfinished || installed?["android"] as? String != mine
++    }
++
++    /// Android was being written over when the Mac went off: it does not start until the update has run again.
++    static var unfinished: Bool { installed?["updating"] as? Bool ?? false }
++
++    private static var installed: [String: Any]? {
++        json(URL(fileURLWithPath: "/Library/Application Support/Inquiline Native/installed.json"))
 +    }
 +}
 +

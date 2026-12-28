@@ -143,6 +143,8 @@ for n in ['etc/init/hlosminkdaemon.rc','bin/hlosminkdaemon',
           # Declared, but nothing on a Mac answers: Qualcomm's sound graph, Bluetooth extras, memory refresh.
           'etc/vintf/manifest/Manifest_IAGM.xml','etc/vintf/manifest/Manifest_IPAL.xml','etc/vintf/manifest/Manifest_IListenSoundModel.xml',
           'etc/vintf/manifest/bt_lmp_event-saidl.xml','etc/vintf/manifest/bttpi-saidl.xml','etc/vintf/manifest/vendor.qti.hardware.bluetooth.btavsprovider.xml','etc/vintf/manifest/qasr_vintf.xml',
+          # Google's own recovery system for the Chromebook: writes a partition a Mac does not have.
+          'etc/init/ota_recovery_updater.rc','bin/ota_recovery_updater','etc/recovery/ota_recovery.img',
           # Tells apps this is a Qualcomm AI chip, so that they fetch models built for it.
           'etc/permissions/com.google.android.feature.aicore_qc_hamoa.xml']:
  # Google's Chromebook firmware and serial number tools (vpd, futility, ec, i2c, camera-tool) stay: they

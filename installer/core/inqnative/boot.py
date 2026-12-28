@@ -10,16 +10,16 @@ Chain: Apple logo -> stage 1 (startup volume) -> Aura -> U-Boot -> systemd-boot 
 """
 import os, shutil, subprocess, tarfile, uuid
 from pathlib import Path
-from . import disk, initrd, speaker, stage2
+from . import disk, initrd, pins, speaker, stage2
 
-# Kernel command line (pinned with Google's build: the vbmeta digest is that build's).
+# Kernel command line (the vbmeta digest is that of Google's build, pins.py).
 # console=ttynull + logo.nologo: no kernel text or penguin on screen at start or shutdown.
 CMDLINE = ("appledrm.show_notch=1 console=ttynull consoleblank=0 log_buf_len=16M quiet loglevel=1 "
            "vt.global_cursor_default=0 logo.nologo panic=0 root=/dev/ram0 rdinit=/inqinit "
            "androidboot.hardware=android-desktop androidboot.hardware.platform=android-desktop "
            "androidboot.slot_suffix=_a "
-           "androidboot.vbmeta.size=7680 androidboot.vbmeta.hash_alg=sha256 "
-           "androidboot.vbmeta.digest=9118d58c024a0b43fef17a1dcdf6b999b5ea9cbc053fd4377d5d78c445b15692 "
+           f"androidboot.vbmeta.size={pins.GOOGLEBOOK['vbmeta']['size']} androidboot.vbmeta.hash_alg=sha256 "
+           f"androidboot.vbmeta.digest={pins.GOOGLEBOOK['vbmeta']['sha256']} "
            "androidboot.vbmeta.device_state=unlocked androidboot.verifiedbootstate=orange "
            "androidboot.veritymode=enforcing printk.devkmsg=on "
            "androidboot.vendor.apex.com.android.hardware.keymint.strongbox.desktop=none "

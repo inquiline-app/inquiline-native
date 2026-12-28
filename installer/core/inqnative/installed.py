@@ -15,12 +15,20 @@ def kit_info(kit):
 
 RECORD = Path("/Library/Application Support/Inquiline Native/installed.json")
 
+def updating(path=None):
+    """Tells the app that Android is being written over and does not start until the update is through (record)."""
+    path = Path(path or RECORD)
+    old = json.loads(path.read_text()) if path.exists() else {}
+    _write(path, {**old, "updating": True})
+
 def record(kit, path=None):
     """Tells the app which drivers Android has now (world-readable; the app compares it with its own kit)."""
-    path = Path(path or RECORD)
+    _write(Path(path or RECORD), {"kit": kit_info(kit), "android": pins.GOOGLEBOOK["zip_sha256"]})
+
+def _write(path, what):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.parent.chmod(0o755)    # Aurora's service, which installs, makes folders only root can open
     tmp = path.with_suffix(".new")
-    tmp.write_text(json.dumps({"kit": kit_info(kit), "android": pins.GOOGLEBOOK["zip_sha256"]}))
+    tmp.write_text(json.dumps(what))
     tmp.chmod(0o644)
     tmp.replace(path)

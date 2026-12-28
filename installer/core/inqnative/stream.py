@@ -41,7 +41,7 @@ class FileSource:
     def read(self, n):
         b = self.f.read(n); self.pos += len(b); return b
 
-def stream_zip_entry(src, pin, on_raw):
+def stream_zip_entry(src, pin, on_raw, quiet=False):
     """Reads the single-entry zip from src, calls on_raw(offset, bytes) for the inflated data."""
     zh = hashlib.sha256(); rh = hashlib.sha256()
     hdr = src.read(30); zh.update(hdr)
@@ -60,7 +60,8 @@ def stream_zip_entry(src, pin, on_raw):
         data = d.decompress(b)
         if data:
             rh.update(data); on_raw(out, data); out += len(data)
-        events.progress("download", src.pos, pin["zip_size"])
+        if not quiet:
+            events.progress("download", src.pos, pin["zip_size"])
         if d.eof:
             tail = d.unused_data
     data = d.flush()
@@ -74,7 +75,8 @@ def stream_zip_entry(src, pin, on_raw):
         raise ValueError("zip checksum mismatch")
     if rh.hexdigest() != pin["raw_sha256"]:
         raise ValueError("raw image checksum mismatch")
-    events.progress("download", pin["zip_size"], pin["zip_size"])
+    if not quiet:
+        events.progress("download", pin["zip_size"], pin["zip_size"])
     return True
 
 class RangeWriter:
