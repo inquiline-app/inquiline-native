@@ -10,6 +10,36 @@ index 0afce71..7bdbfe2 100644
  
  #define ATRACE_TAG ATRACE_TAG_GRAPHICS
  
+diff --git a/drm/DrmConnector.cpp b/drm/DrmConnector.cpp
+index 1478e61..0668d6c 100644
+--- a/drm/DrmConnector.cpp
++++ b/drm/DrmConnector.cpp
+@@ -239,6 +239,12 @@ bool DrmConnector::IsInternal() const {
+          type == DRM_MODE_CONNECTOR_DPI || type == DRM_MODE_CONNECTOR_SPI;
+ }
+ 
++bool DrmConnector::IsPanel() const {
++  auto type = connector_->connector_type;
++  return type == DRM_MODE_CONNECTOR_LVDS || type == DRM_MODE_CONNECTOR_eDP ||
++         type == DRM_MODE_CONNECTOR_DSI;
++}
++
+ bool DrmConnector::IsExternal() const {
+   auto type = connector_->connector_type;
+   return type == DRM_MODE_CONNECTOR_HDMIA ||
+diff --git a/drm/DrmConnector.h b/drm/DrmConnector.h
+index 55e9888..a550fd6 100644
+--- a/drm/DrmConnector.h
++++ b/drm/DrmConnector.h
+@@ -73,6 +73,8 @@ class DrmConnector : public PipelineBindable<DrmConnector> {
+   bool SupportsEncoder(DrmEncoder &enc) const;
+ 
+   virtual bool IsInternal() const;
++  // A built-in panel, as opposed to other connectors that count as internal.
++  virtual bool IsPanel() const;
+   virtual bool IsExternal() const;
+   bool IsWriteback() const;
+   bool IsValid() const;
 diff --git a/drm/DrmHwc.cpp b/drm/DrmHwc.cpp
 index baf118f..5ba1ef6 100644
 --- a/drm/DrmHwc.cpp
@@ -60,6 +90,139 @@ index 908b83e..ec0b31e 100644
          frontend_interface_->NotifyDisplayLinkStatus(attached_it->second);
        }
  
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 66f7c76..e2a0469 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -492,6 +492,8 @@ auto HwcDisplay::PresentStagedComposition(
+   // for up to 1.25 vsync period and blocks viable presents in SurfaceFlinger.
+   GetPipe().atomic_state_manager->WaitLastFrame();
+ 
++  ApplyPendingBrightness();
++
+   uint32_t vperiod_ns = GetCurrentVsyncPeriodNs();
+   if (desired_present_time && vperiod_ns != 0) {
+     // DRM atomic uAPI does not support specifying that a commit should be
+@@ -961,20 +963,7 @@ bool HwcDisplay::Init() {
+     }
+ #endif
+ 
+-    // Attempt to initialize backlight
+-    if (GetPipe().connector->Get()->IsInternal()) {
+-      auto backlights = SysfsBacklightController::EnumerateBacklights();
+-      for (const auto &name : backlights) {
+-        // TODO(seanpaul): logic to associate backlight with connector
+-        backlight_controller_ = SysfsBacklightController::CreateInstanceFromName(
+-            name);
+-        if (backlight_controller_) {
+-          ALOGI("Associated backlight %s with display %d", name.c_str(),
+-                static_cast<int>(handle_));
+-          break;
+-        }
+-      }
+-    }
++    FindBacklight();
+   }
+ 
+   HwcLayer::LayerProperties lp;
+@@ -1894,20 +1883,63 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
+                         config->mode.GetRawMode().vdisplay);
+ }
+ 
++auto HwcDisplay::HasBacklight() const -> bool {
++  if (backlight_controller_) {
++    return true;
++  }
++  return pipeline_ && pipeline_->connector && pipeline_->connector->Get() &&
++         pipeline_->connector->Get()->IsPanel();
++}
++
++auto HwcDisplay::FindBacklight() -> bool {
++  if (backlight_controller_) {
++    return true;
++  }
++  if (!pipeline_ || !pipeline_->connector || !pipeline_->connector->Get() ||
++      !pipeline_->connector->Get()->IsInternal()) {
++    return false;
++  }
++
++  for (const auto &name : SysfsBacklightController::EnumerateBacklights()) {
++    if (!SysfsBacklightController::IsUsableFor(
++            name, pipeline_->connector->Get()->GetName())) {
++      continue;
++    }
++    backlight_controller_ = SysfsBacklightController::CreateInstanceFromName(
++        name);
++    if (backlight_controller_) {
++      ALOGI("Associated backlight %s with display %d", name.c_str(),
++            static_cast<int>(handle_));
++      return true;
++    }
++  }
++  return false;
++}
++
++void HwcDisplay::ApplyPendingBrightness() {
++  if (!brightness_pending_ || !FindBacklight()) {
++    return;
++  }
++  brightness_pending_ = false;
++  backlight_controller_->SetBrightness(std::optional<float>(brightness_));
++}
++
+ auto HwcDisplay::SetBrightness(float brightness) -> bool {
++  brightness_pending_ = false;
+   if (brightness >= 0.0F && GetPipe().connector->Get()->IsInternal()) {
+     brightness_ = ColorUtil::ScaleBrightnessIfNeeded(brightness);
+-    if (HasBacklight()) {
++    if (FindBacklight()) {
+       return backlight_controller_->SetBrightness(
+           std::optional<float>(brightness_));
+     }
++    brightness_pending_ = HasBacklight();
+     return true;
+   }
+ 
+   // Negative values indicate turning the backlight off per HAL API.
+   // Set to 0 so downstream color and gamma pipelines scale to 0 (black).
+   brightness_ = 0.0F;
+-  if (HasBacklight()) {
++  if (FindBacklight()) {
+     return backlight_controller_->SetBrightness(std::nullopt);
+   }
+   return true;
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index d18894a..f423e89 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -208,9 +208,10 @@ class HwcDisplay : public ICompositorDisplay {
+   // Get the port id that this display is plugged into.
+   auto GetPort() const -> uint8_t;
+ 
+-  auto HasBacklight() const -> bool {
+-    return backlight_controller_ != nullptr;
+-  }
++  // A built-in panel counts as having a backlight before the kernel announces
++  // it: some drivers register it once the panel runs, but the client asks only
++  // once, when it first turns the display on.
++  auto HasBacklight() const -> bool;
+ 
+   auto SetBrightness(float brightness) -> bool;
+ 
+@@ -487,7 +488,13 @@ class HwcDisplay : public ICompositorDisplay {
+       display_mode_reporter_;
+   std::unique_ptr<DisplayConfigurationResultReporter> config_result_reporter_;
+ 
++  // Looks for the panel's backlight, if it has not been found yet.
++  auto FindBacklight() -> bool;
++  // Hands a level that came before the backlight did to the backlight.
++  void ApplyPendingBrightness();
++
+   std::unique_ptr<BacklightController> backlight_controller_;
++  bool brightness_pending_ = false;
+ 
+   PresentedCompositionCache last_presented_composition_;
+ };
 diff --git a/hwc3/service.cpp b/hwc3/service.cpp
 index 268b892..45fc76f 100644
 --- a/hwc3/service.cpp
@@ -81,3 +244,62 @@ index 268b892..45fc76f 100644
    auto composer = ndk::SharedRefBase::make<Composer>();
    if (!composer) {
      ALOGE("Failed to create composer");
+diff --git a/utils/SysfsBacklightController.cpp b/utils/SysfsBacklightController.cpp
+index 0170b9c..0817dbd 100644
+--- a/utils/SysfsBacklightController.cpp
++++ b/utils/SysfsBacklightController.cpp
+@@ -21,6 +21,7 @@
+ #include <android-base/strings.h>
+ #include <dirent.h>
+ #include <linux/fb.h>
++#include <unistd.h>
+ 
+ #include <cerrno>
+ #include <cstring>
+@@ -76,6 +77,31 @@ auto SysfsBacklightController::EnumerateBacklights() -> std::set<std::string> {
+   return ret;
+ }
+ 
++auto SysfsBacklightController::IsUsableFor(const std::string &name,
++                                           const std::string &connector_name)
++    -> bool {
++  const std::string path = kBasePath + "/" + name;
++
++  // A backlight just registered cannot be written until ueventd has set the
++  // owner of its files.
++  if (access((path + "/bl_power").c_str(), W_OK) != 0 ||
++      access((path + "/brightness").c_str(), W_OK) != 0) {
++    return false;
++  }
++
++  // The parent of an external display's backlight is its connector, named
++  // card<number>-<connector>. A panel's may also be the display controller.
++  std::string parent;
++  if (::android::base::Readlink(path + "/device", &parent)) {
++    parent = ::android::base::Basename(parent);
++    if (::android::base::StartsWith(parent, "card") &&
++        !::android::base::EndsWith(parent, "-" + connector_name)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ auto SysfsBacklightController::CreateInstanceFromName(
+     const std::string &name, std::unique_ptr<BacklightFileInterface> file_intf)
+     -> std::unique_ptr<BacklightController> {
+diff --git a/utils/SysfsBacklightController.h b/utils/SysfsBacklightController.h
+index 0aacca3..bdda858 100644
+--- a/utils/SysfsBacklightController.h
++++ b/utils/SysfsBacklightController.h
+@@ -37,6 +37,10 @@ class SysfsBacklightController : public BacklightController {
+   // CreateInstanceFromName to create a controller for that backlight.
+   static auto EnumerateBacklights() -> std::set<std::string>;
+ 
++  // Whether the backlight is ready for use and not another connector's.
++  static auto IsUsableFor(const std::string &name,
++                          const std::string &connector_name) -> bool;
++
+   // Creates a controller for the backlight with the given name. Returns nullptr
+   // if the backlight could not be found or initialized.
+   static auto CreateInstanceFromName(
