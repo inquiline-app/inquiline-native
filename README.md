@@ -29,7 +29,7 @@ If you want Android apps in windows on your Mac desktop, that's [Inquiline](http
 
 Installing changes your Mac's disk. Please read this first.
 
-- **Which Macs.** Macs with M1 to M6 and the MacBook Neo. See [Macs](#macs) for the ones we have run it on and the few that can't be installed yet.
+- **Which Macs.** Macs with M1 to M6 and the MacBook Neo. See [Macs](#macs) for the ones it runs on and the few that can't be installed yet.
 - **Back up your Mac.** Installing makes macOS's part of the disk smaller. Your files stay, but have a backup before you change a disk.
 - **You choose the size once.** Android gets at least 32 GB, and the size can't be changed later without installing again.
 - **Android's screen lock is weaker than your Mac's.** It isn't backed by a security chip here. Android's data is encrypted, but don't rely on it for sensitive accounts.
@@ -128,14 +128,24 @@ Found a problem? Please [open an issue](https://github.com/inquiline-app/inquili
 
 ## Macs
 
+It works on these, and these people confirmed it. Thank you!
+
+| Mac | Confirmed by |
+|---|---|
+| MacBook Air 13″ (M3) | [@GeantW0rld](https://github.com/GeantW0rld) ([#4](https://github.com/inquiline-app/inquiline-native/issues/4)) |
+| MacBook Pro 13″ (M1) | [@xit3a](https://github.com/xit3a) ([#2](https://github.com/inquiline-app/inquiline-native/issues/2)). The trackpad can freeze |
+| MacBook Air 13″ (M1) | [@Nathan1887](https://github.com/Nathan1887) ([#1](https://github.com/inquiline-app/inquiline-native/issues/1)) |
+| MacBook Air 15″ (M2), Mac mini (M4) | [@mehmedian](https://github.com/mehmedian) |
+
+**Does it work on yours?** [Open an issue](https://github.com/inquiline-app/inquiline-native/issues/new) and I'll add you.
+
+The others:
+
 | | |
 |---|---|
-| Run by us | MacBook Air 15″ (M2), Mac mini (M4). The MacBook Air 13″ (M1) ran 0.2 |
-| Simulated only | The other Macs with M1 to M6, and the MacBook Neo. Every installation step passes with their hardware description, but nobody has started one yet |
+| Simulated only | The other Macs with M1 to M6, and the MacBook Neo. Every installation step passes with their hardware description, but we haven't heard from one that runs it yet |
 | Can't be installed yet | MacBook Pro 14″ (M6), iMac (M6) |
 | Speakers stay silent for now | iMac (M1, M3, M4), Mac mini (M4 Pro, M5 Pro), Mac Pro (M2 Ultra). Headphones and connected screens work |
-
-If you run it on a Mac from the second row, please [tell us how it went](https://github.com/inquiline-app/inquiline-native/issues).
 
 ## Privacy
 
