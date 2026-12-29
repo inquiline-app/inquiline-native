@@ -190,11 +190,13 @@ static void start_logger(const struct layout *l) {
   }
   a += (uint64_t)slot * LOG_LEN;
   char *buf = calloc(1, LOG_LEN); if (!buf) _exit(1);
-  size_t len = snprintf(buf, 64, "INQLOG02 %lu\n", last + 1), flushed = 0; char rec[8192];
+  size_t len = snprintf(buf, 64, "INQLOG02 %lu\n", last + 1), flushed = 0; char rec[8193];
   rw(disk, buf, LOG_LEN, a, 1);                        // nothing of the older start may remain
   for (int full = 0; !full;) {
-    ssize_t r = read(km, rec, sizeof rec);
+    ssize_t r = read(km, rec, sizeof rec - 1);
     if (r > 0) {
+      rec[r] = 0;
+      if ((atoi(rec) & 7) == 7 || strstr(rec, ": contacts: ") || strstr(rec, ": PM: ")) continue;   // the drivers' details: inq-recorder keeps them
       if (len + r > LOG_LEN) full = 1;                 // keep the start of the boot
       else { memcpy(buf + len, rec, r); len += r; continue; }
     } else if (r < 0 && (errno == EINTR || errno == EPIPE)) continue;

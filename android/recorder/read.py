@@ -3,13 +3,14 @@
 import struct, sys, zlib
 FIRST, SEG, HEAD = 8 << 20, 256 << 10, 4096
 
-def segments(b):
-    """[(number, start of the run, text)], oldest first; a damaged one is left out."""
+def segments(b, book=""):
+    """[(number, start of the run, text)], oldest first; a damaged one is left out. book: "" is Android and the kernel."""
     out = []
     for o in range(FIRST, len(b) - SEG + 1, SEG):
         magic, seq, run, n, crc = struct.unpack_from("<8sQQII", b, o)
         z = b[o + HEAD:o + HEAD + n]
-        if magic == b"INQSEG01" and n <= SEG - HEAD and zlib.crc32(z) == crc:
+        name = b[o + 32:o + 56].split(b"\0")[0].decode() if magic == b"INQDET01" else ""
+        if magic == (b"INQDET01" if book else b"INQSEG01") and name == book and n <= SEG - HEAD and zlib.crc32(z) == crc:
             out.append((seq, run, zlib.decompressobj().decompress(z)))
     return sorted(out)
 

@@ -38,8 +38,13 @@ struct.pack_into("<8sQQII", b, r.FIRST + 39 * r.SEG, b"INQSEG01", 999, 1, 100, 5
 for o, n in ((0, 41), (4 << 20, 42)):
     k = b"INQLOG02 %d\n" % n + b"6,1,123456,-;start %d of a@b.co\n SUBSYSTEM=x\n3,2,99999999,-,caller=T1;late; x\nodd line" % n
     b[o:o + len(k)] = k
+for i, (n, s) in enumerate((("Trackpad", b"12-28 10:00:01.000 K 6: contacts: 1 at 192.168.1.44\n" * 900), ("External display", fake), ("Trackpad", b"12-28 10:00:02.000 K 6: contacts: 2\n"), ("../x", b"no\n"))):
+    z = zlib.compress(s); o = r.FIRST + (92 + i) * r.SEG
+    struct.pack_into("<8sQQII24s", b, o, b"INQDET01", 5000 + i, 2000, len(z), zlib.crc32(z), n.encode()); b[o + r.HEAD:o + r.HEAD + len(z)] = z
 (W / "recovery_a").write_bytes(b)
 b = bytes(b); a = r.recorded(b); words = r.networks(a)
+assert r.books(b) == ["External display", "Trackpad"]
+for n in r.books(b): (W / f"py/5 Details, {n}.txt").write_text(r.clean(r.recorded(b, book=n), words), encoding="utf-8", newline="")
 (W / "py/2 Android.txt").write_text(r.clean(a, words), encoding="utf-8", newline="")
 for n, t in enumerate(r.starts(b)):
     (W / f"py/3 Start of Android, {'last' if n == 0 else 'the one before'}.txt").write_text(r.clean(t, words), encoding="utf-8", newline="")

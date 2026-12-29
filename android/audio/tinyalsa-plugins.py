@@ -81,3 +81,92 @@ if 'mac_card_real' not in s:
     a='h_status = mixer_grp_open(mixer, card, true);'; assert s.count(a)==1; s=s.replace(a,'h_status = mixer_grp_open(mixer, mac_card_real(card), true);')
     a='#include <tinyalsa/mixer.h>\n'; assert s.count(a)==1; s=s.replace(a,a+'#include <tinyalsa/mac_card.h>\n'); open(mp,'w').write(s)
 print('ok3')
+
+# 4. A card that takes no 16-bit samples (a screen's sound on newer Macs: 32-bit containers only) gets the same
+#    samples in the container it takes, as alsa-lib's plug layer does.
+s=open(p).read()
+if 'pcm->widen' not in s:
+    def r(a,b):
+        global s
+        assert s.count(a)==1,a; s=s.replace(a,b)
+    r('''    struct snd_node *snd_node;
+};
+
+static int oops(''','''    struct snd_node *snd_node;
+    /** MacBook build: how far 16-bit samples are shifted up into the card's 32-bit containers, or 0 */
+    unsigned int widen;
+};
+
+static int oops(''')
+    r('''    if (pcm->ops->ioctl(pcm->data, SNDRV_PCM_IOCTL_HW_PARAMS, &params)) {
+        int errno_copy = errno;
+        oops(pcm, errno, "cannot set hw params");
+        return -errno_copy;
+    }
+''','''    const struct snd_pcm_hw_params wanted = params;
+    int refused = pcm->ops->ioctl(pcm->data, SNDRV_PCM_IOCTL_HW_PARAMS, &params) ? errno : 0;
+    pcm->widen = 0;
+    if (refused == EINVAL && pcm->ops == &hw_ops && config->format == PCM_FORMAT_S16_LE &&
+        !(pcm->flags & (PCM_IN | PCM_MMAP))) {
+        static const struct { unsigned int format, shift; } wider[] = {
+            { SNDRV_PCM_FORMAT_S24_LE, 8 }, { SNDRV_PCM_FORMAT_S32_LE, 16 } };
+        for (unsigned int i = 0; i < ARRAY_SIZE(wider) && refused; i++) {
+            params = wanted;
+            param_set_mask(&params, SNDRV_PCM_HW_PARAM_FORMAT, wider[i].format);
+            if (pcm->ops->ioctl(pcm->data, SNDRV_PCM_IOCTL_HW_PARAMS, &params) == 0) {
+                pcm->widen = wider[i].shift;
+                refused = 0;
+            }
+        }
+    }
+    if (refused) {
+        /* say what the card does take */
+        param_init(&params);
+        if (pcm->ops->ioctl(pcm->data, SNDRV_PCM_IOCTL_HW_REFINE, &params))
+            oops(pcm, refused, "cannot set hw params, the card takes none");
+        else
+            oops(pcm, refused, "cannot set hw params, the card takes formats %#x, %u-%u Hz, %u-%u channels",
+                 param_to_mask(&params, SNDRV_PCM_HW_PARAM_FORMAT)->bits[0],
+                 param_get_min(&params, SNDRV_PCM_HW_PARAM_RATE), param_get_max(&params, SNDRV_PCM_HW_PARAM_RATE),
+                 param_get_min(&params, SNDRV_PCM_HW_PARAM_CHANNELS),
+                 param_get_max(&params, SNDRV_PCM_HW_PARAM_CHANNELS));
+        return -refused;
+    }
+''')
+    r('''static int pcm_rw_transfer(struct pcm *pcm, void *data, unsigned int frames)
+{
+''','''/* MacBook build: writes 16-bit samples to a card that takes 32-bit containers. */
+static int pcm_write_widened(struct pcm *pcm, const int16_t *data, unsigned int frames)
+{
+    int32_t wide[1024];
+    const unsigned int channels = pcm->config.channels;
+    unsigned int done = 0;
+
+    while (done < frames) {
+        unsigned int n = frames - done, most = ARRAY_SIZE(wide) / channels;
+        struct snd_xferi transfer;
+
+        if (n > most)
+            n = most;
+        for (unsigned int i = 0; i < n * channels; i++)
+            wide[i] = (int32_t)data[done * channels + i] * (1 << pcm->widen);
+        transfer.buf = wide;
+        transfer.frames = n;
+        transfer.result = 0;
+        if (pcm->ops->ioctl(pcm->data, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &transfer))
+            return done ? (int)done : -1;
+        done += transfer.result;
+        if (transfer.result < (snd_pcm_sframes_t)n)
+            break;
+    }
+    return done;
+}
+
+static int pcm_rw_transfer(struct pcm *pcm, void *data, unsigned int frames)
+{
+    if (pcm->widen)
+        return pcm_write_widened(pcm, data, frames);
+
+''')
+    open(p,'w').write(s)
+print('ok4')

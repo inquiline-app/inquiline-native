@@ -124,6 +124,391 @@ index 52583b267..81410dcb3 100644
  		}
  		if (IS_ERR(planes[zpos]))
  			return PTR_ERR(planes[zpos]);
+diff --git a/drivers/gpu/drm/apple/audio-link-test.c b/drivers/gpu/drm/apple/audio-link-test.c
+index 5617a2013..384954b40 100644
+--- a/drivers/gpu/drm/apple/audio-link-test.c
++++ b/drivers/gpu/drm/apple/audio-link-test.c
+@@ -951,6 +951,73 @@ static void dcpaud_sieve_takes_params_only(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, sieve.nchans, 0U);
+ }
+ 
++/* A converted stream advertises S32_LE to ALSA but selects the 16-bit link. */
++static void dcpaud_s16_stream_sieve(struct kunit *test)
++{
++	struct platform_device *pdev;
++	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
++	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
++	struct dcpaud_card *cpriv = dcpaud_substream_card(sub);
++	struct snd_pcm_hw_params *params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
++	struct dcp_sound_format_mask sieve;
++	struct snd_mask *m;
++	struct snd_interval *i;
++
++	KUNIT_ASSERT_NOT_NULL(test, params);
++	m = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++	snd_mask_set_format(m, SNDRV_PCM_FORMAT_S32_LE);
++	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
++	i->min = 2;
++	i->max = 2;
++	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
++	i->min = 48000;
++	i->max = 48000;
++
++	sub->ops = &dcp_native_s16_ops;
++	dcpaud_link_sieve(cpriv, params, &sieve);
++	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S16_LE);
++	KUNIT_EXPECT_EQ(test, sieve.rates, snd_pcm_rate_to_rate_bit(48000));
++	KUNIT_EXPECT_EQ(test, sieve.nchans, BIT(2));
++
++	sub->ops = &dcp_native_playback_ops;
++	dcpaud_link_sieve(cpriv, params, &sieve);
++	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S32_LE);
++
++	snd_mask_none(m);
++	snd_mask_set_format(m, SNDRV_PCM_FORMAT_S24_LE);
++	sub->ops = &dcp_native_s16_ops;
++	dcpaud_link_sieve(cpriv, params, &sieve);
++	KUNIT_EXPECT_EQ(test, sieve.formats, 0ULL);
++}
++
++static void dcpaud_s16_stream_copy(struct kunit *test)
++{
++	struct platform_device *pdev;
++	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
++	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
++	__le32 src[] = { cpu_to_le32(0x7fffffff), cpu_to_le32(0x80000000),
++			 cpu_to_le32(0x0000ffff), cpu_to_le32(0xffff0000) };
++	__le32 dst[6] = {};
++	struct kvec vec = { .iov_base = src, .iov_len = sizeof(src) };
++	struct iov_iter iter;
++
++	sub->runtime->dma_area = (u8 *)dst;
++	iov_iter_kvec(&iter, ITER_SOURCE, &vec, 1, sizeof(src));
++	KUNIT_ASSERT_EQ(test, dcp_pcm_s16_copy(sub, 0, 4, &iter, sizeof(src)), 0);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[0]), 0U);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[1]), 32767U);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[2]), (u32)-32768);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[3]), 0U);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[4]), U32_MAX);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[5]), 0U);
++
++	/* A short copy must not put raw samples in the DMA ring. */
++	iov_iter_kvec(&iter, ITER_SOURCE, &vec, 1, 3);
++	KUNIT_EXPECT_EQ(test, dcp_pcm_s16_copy(sub, 0, 0, &iter, 4), -EFAULT);
++	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[0]), 0U);
++	sub->runtime->dma_area = NULL;
++}
++
+ static void dcpaud_link_format_bounds(struct kunit *test)
+ {
+ 	struct platform_device *pdev;
+@@ -1035,6 +1102,8 @@ static struct kunit_case dcpaud_link_cases[] = {
+ 	KUNIT_CASE(dcpaud_eld_refresh_needs_connection),
+ 	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),
+ 	KUNIT_CASE(dcpaud_sieve_takes_params_only),
++	KUNIT_CASE(dcpaud_s16_stream_sieve),
++	KUNIT_CASE(dcpaud_s16_stream_copy),
+ 	KUNIT_CASE(dcpaud_link_format_bounds),
+ 	{}
+ };
+diff --git a/drivers/gpu/drm/apple/audio.c b/drivers/gpu/drm/apple/audio.c
+index 51196e781..24c2864a1 100644
+--- a/drivers/gpu/drm/apple/audio.c
++++ b/drivers/gpu/drm/apple/audio.c
+@@ -25,6 +25,7 @@
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/suspend.h>
++#include <linux/uio.h>
+ #include <drm/drm_connector.h>
+ #include <drm/drm_eld.h>
+ #include <linux/hdmi.h>
+@@ -356,10 +357,34 @@ static void dcpaud_fill_fmt_sieve(struct snd_pcm_hw_params *params,
+ 	}
+ }
+ 
+-static void dcpaud_consult_elements(struct dcp_audio *dcpaud,
++#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
++static const struct snd_pcm_ops dcp_native_s16_ops;
++#endif
++
++static bool dcpaud_converts_s16(struct dcpaud_card *cpriv)
++{
++#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
++	return cpriv->substream && cpriv->substream->ops == &dcp_native_s16_ops;
++#else
++	return false;
++#endif
++}
++
++/* Both refinement and final selection must ask for the same link element. */
++static void dcpaud_link_sieve(struct dcpaud_card *cpriv, struct snd_pcm_hw_params *params,
++			      struct dcp_sound_format_mask *sieve)
++{
++	dcpaud_fill_fmt_sieve(params, sieve);
++	if (dcpaud_converts_s16(cpriv))
++		sieve->formats = sieve->formats & SNDRV_PCM_FMTBIT_S32_LE ?
++				 SNDRV_PCM_FMTBIT_S16_LE : 0;
++}
++
++static void dcpaud_consult_elements(struct dcpaud_card *cpriv,
+ 				    struct snd_pcm_hw_params *params,
+ 				    struct dcp_sound_format_mask *hits)
+ {
++	struct dcp_audio *dcpaud = cpriv->dcpaud;
+ 	struct dcp_sound_format_mask sieve;
+ 	struct dcp_parse_ctx elements = {
+ 		.dcp = dcpaud_get_dcp(dcpaud),
+@@ -371,9 +396,11 @@ static void dcpaud_consult_elements(struct dcp_audio *dcpaud,
+ #endif
+ 	};
+ 
+-	dcpaud_fill_fmt_sieve(params, &sieve);
++	dcpaud_link_sieve(cpriv, params, &sieve);
+ 	dev_dbg(dcpaud->dev, "elements in: %llx %x %x\n", sieve.formats, sieve.nchans, sieve.rates);
+ 	parse_sound_constraints(&elements, &sieve, hits);
++	if (dcpaud_converts_s16(cpriv) && hits->formats)
++		hits->formats = SNDRV_PCM_FMTBIT_S32_LE;
+ 	dev_dbg(dcpaud->dev, "elements out: %llx %x %x\n", hits->formats, hits->nchans, hits->rates);
+ }
+ 
+@@ -429,7 +456,7 @@ static int dcpaud_select_cookie(struct dcpaud_card *cpriv,
+ 	};
+ 	int ret;
+ 
+-	dcpaud_fill_fmt_sieve(params, &sieve);
++	dcpaud_link_sieve(cpriv, params, &sieve);
+ 	ret = parse_sound_mode(&elements, &sieve, &cpriv->selected_chmap,
+ 			       &cpriv->selected_cookie);
+ 	if (ret > 0)
+@@ -440,12 +467,12 @@ static int dcpaud_select_cookie(struct dcpaud_card *cpriv,
+ static int dcpaud_rule_channels(struct snd_pcm_hw_params *params,
+ 				struct snd_pcm_hw_rule *rule)
+ {
+-	struct dcp_audio *dcpaud = rule->private;
++	struct dcpaud_card *cpriv = rule->private;
+ 	struct snd_interval *c = hw_param_interval(params,
+ 				SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct dcp_sound_format_mask hits = {0, 0, 0};
+ 
+-	dcpaud_consult_elements(dcpaud, params, &hits);
++	dcpaud_consult_elements(cpriv, params, &hits);
+ 
+ 	return dcpaud_interval_bitmask(c, hits.nchans);
+ }
+@@ -465,12 +492,12 @@ static int dcpaud_refine_fmt_mask(struct snd_mask *m, u64 mask)
+ static int dcpaud_rule_format(struct snd_pcm_hw_params *params,
+ 			       struct snd_pcm_hw_rule *rule)
+ {
+-	struct dcp_audio *dcpaud = rule->private;
++	struct dcpaud_card *cpriv = rule->private;
+ 	struct snd_mask *f = hw_param_mask(params,
+ 				SNDRV_PCM_HW_PARAM_FORMAT);
+ 	struct dcp_sound_format_mask hits;
+ 
+-	dcpaud_consult_elements(dcpaud, params, &hits);
++	dcpaud_consult_elements(cpriv, params, &hits);
+ 
+ 	return dcpaud_refine_fmt_mask(f, hits.formats);
+ }
+@@ -478,12 +505,12 @@ static int dcpaud_rule_format(struct snd_pcm_hw_params *params,
+ static int dcpaud_rule_rate(struct snd_pcm_hw_params *params,
+ 			     struct snd_pcm_hw_rule *rule)
+ {
+-	struct dcp_audio *dcpaud = rule->private;
++	struct dcpaud_card *cpriv = rule->private;
+ 	struct snd_interval *r = hw_param_interval(params,
+ 				SNDRV_PCM_HW_PARAM_RATE);
+ 	struct dcp_sound_format_mask hits;
+ 
+-	dcpaud_consult_elements(dcpaud, params, &hits);
++	dcpaud_consult_elements(cpriv, params, &hits);
+ 
+ 	return snd_interval_rate_bits(r, hits.rates);
+ }
+@@ -669,13 +696,13 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
+ 		goto err_release_dma;
+ 
+ 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_FORMAT,
+-			    dcpaud_rule_format, dcpaud,
++			    dcpaud_rule_format, cpriv,
+ 			    SNDRV_PCM_HW_PARAM_CHANNELS, SNDRV_PCM_HW_PARAM_RATE, -1);
+ 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_CHANNELS,
+-			    dcpaud_rule_channels, dcpaud,
++			    dcpaud_rule_channels, cpriv,
+ 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_RATE, -1);
+ 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+-			    dcpaud_rule_rate, dcpaud,
++			    dcpaud_rule_rate, cpriv,
+ 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_CHANNELS, -1);
+ 
+ 	hw = dcp_pcm_hw;
+@@ -1165,8 +1192,9 @@ static const struct snd_pcm_ops dcp_playback_ops = {
+  * (44.1 kHz music, 48 kHz video). macOS runs the link at one nominal rate
+  * and format and converts the streams to it; so does this driver while it
+  * holds links: the PCM offers one rate (48 kHz, else 44.1 or 32 kHz) and one
+- * sample size (24 bits, else 16), both of one element that takes them in
+- * stereo, and userspace resamples. Channel layouts stay free: a layout
++ * sample size (24 bits) when a stereo element takes both, and userspace
++ * resamples. A 16-bit-only sink keeps its own rates and uses a converted
++ * stream. Channel layouts stay free: a layout
+  * change is heard.
+  *
+  * The pair covers every layout, not only the stereo that links are held in:
+@@ -1175,10 +1203,10 @@ static const struct snd_pcm_ops dcp_playback_ops = {
+  * ruled stereo out (PipeWire built no HDMI sink).
+  */
+ static int dcpaud_pin_rate_format(struct dcp_audio *dcpaud,
+-				  struct snd_pcm_runtime *runtime)
++				  struct snd_pcm_runtime *runtime, bool *convert)
+ {
+ 	static const unsigned int rates[] = { 48000, 44100, 32000 };
+-	/* The 24-bit element only: a 16-bit one would need a widening path (see open). */
++	/* Prefer a direct 24-bit stereo element whenever available. */
+ 	static const snd_pcm_format_t formats[] = {
+ 		SNDRV_PCM_FORMAT_S24_LE,
+ 	};
+@@ -1205,8 +1233,24 @@ static int dcpaud_pin_rate_format(struct dcp_audio *dcpaud,
+ 				rate = rates[i];
+ 				rate_bit = j;
+ 			}
+-	if (!rate)
+-		return 0;	/* no stereo LPCM element: the sink decides */
++	if (!rate) {
++		/* Leave every sink with a direct mode on the normal DMA path. */
++		sieve.formats = dcp_pcm_hw.formats;
++		sieve.nchans = GENMASK(dcp_pcm_hw.channels_max, dcp_pcm_hw.channels_min);
++		elements.pos = 0;
++		if (parse_sound_constraints(&elements, &sieve, &hits) ||
++		    hits.formats != SNDRV_PCM_FMTBIT_S16_LE)
++			return 0;
++
++		/* mmap would bypass the conversion in dcp_pcm_s16_copy(). */
++		runtime->hw.info &= ~(SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID);
++		ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
++						   SNDRV_PCM_FMTBIT_S32_LE);
++		if (ret < 0)
++			return ret;
++		*convert = true;
++		return snd_pcm_hw_constraint_msbits(runtime, 0, 32, 16);
++	}
+ 
+ 	/* The sample size of an element that takes that rate in stereo */
+ 	sieve.rates = BIT(rate_bit);
+@@ -1342,12 +1386,42 @@ static void dcpaud_stale_work(struct work_struct *work)
+ 		dcpaud_drop_stale(dcpaud);
+ }
+ 
++static const struct snd_pcm_ops dcp_native_playback_ops;
++
++/*
++ * The DPA consumes one word per channel. Keep ALSA and DMA frame sizes
++ * identical, but put only the signed top 16 bits of each S32_LE sample
++ * in that word. Stage the input so DMA cannot see unconverted samples,
++ * even on a short copy.
++ */
++static int dcp_pcm_s16_copy(struct snd_pcm_substream *substream, int channel,
++			    unsigned long pos, struct iov_iter *iter, unsigned long bytes)
++{
++	__le32 samples[64];
++	__le32 *dst = (void *)(substream->runtime->dma_area + pos);
++
++	if (!IS_ALIGNED(pos | bytes, sizeof(*dst)))
++		return -EINVAL;
++
++	while (bytes) {
++		size_t len = min_t(size_t, bytes, sizeof(samples));
++		size_t i;
++
++		if (copy_from_iter(samples, len, iter) != len)
++			return -EFAULT;
++		for (i = 0; i < len / sizeof(*dst); i++)
++			*dst++ = cpu_to_le32((s32)le32_to_cpu(samples[i]) >> 16);
++		bytes -= len;
++	}
++	return 0;
++}
++
+ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
+ {
+ 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+ 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
+ 	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
+-	bool open_ok = false, had_dma = false;
++	bool open_ok = false, had_dma = false, convert = false;
+ 	bool live;
+ 	int ret;
+ 
+@@ -1375,7 +1449,7 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
+ 			ret = 0;
+ 	}
+ 	if (!ret && live && !cpriv->open_unplugged) {
+-		ret = dcpaud_pin_rate_format(dcpaud, substream->runtime);
++		ret = dcpaud_pin_rate_format(dcpaud, substream->runtime, &convert);
+ 		if (!ret)
+ 			ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+ 							   SNDRV_PCM_HW_PARAM_PERIOD_TIME, 0,
+@@ -1401,6 +1475,9 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
+ 			dcp_audiosrv_close(dcp_dev);
+ 		if (open_ok && had_dma)
+ 			dcp_audio_dma_put(dcp_dev);
++	} else if (convert) {
++		/* One playback substream per card. Close restores the normal ops. */
++		substream->ops = &dcp_native_s16_ops;
+ 	}
+ 
+ 	return ret;
+@@ -1414,6 +1491,8 @@ static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
+ 	int ret = dcp_pcm_close(substream);
+ 	bool held;
+ 
++	substream->ops = &dcp_native_playback_ops;
++
+ 	/*
+ 	 * A held link keeps its service open. Closing the PCM terminated the
+ 	 * channel's transfer, which leaves the idle one, the silence, running.
+@@ -1509,6 +1588,22 @@ static int dcp_pcm_native_hw_params(struct snd_pcm_substream *substream,
+ 	return dcp_pcm_hw_params(substream, params);
+ }
+ 
++static int dcp_pcm_s16_hw_params(struct snd_pcm_substream *substream,
++				 struct snd_pcm_hw_params *params)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	if (params_format(params) != SNDRV_PCM_FORMAT_S32_LE ||
++	    params_access(params) != SNDRV_PCM_ACCESS_RW_INTERLEAVED)
++		return -EINVAL;
++	ret = dcp_pcm_native_hw_params(substream, params);
++	/* ALSA skips its buffer clear for PCMs providing their own copy. */
++	if (!ret && runtime->dma_area)
++		memset(runtime->dma_area, 0, runtime->dma_bytes);
++	return ret;
++}
++
+ static int dcp_pcm_native_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+@@ -2005,6 +2100,18 @@ static const struct snd_pcm_ops dcp_native_playback_ops = {
+ 	.sync_stop = dcp_pcm_native_sync_stop,
+ 	.pointer = dcp_pcm_pointer,
+ };
++
++static const struct snd_pcm_ops dcp_native_s16_ops = {
++	.open = dcp_pcm_native_open,
++	.close = dcp_pcm_native_close,
++	.hw_params = dcp_pcm_s16_hw_params,
++	.copy = dcp_pcm_s16_copy,
++	.hw_free = dcp_pcm_native_hw_free,
++	.prepare = dcp_pcm_native_prepare,
++	.trigger = dcp_pcm_native_trigger,
++	.sync_stop = dcp_pcm_native_sync_stop,
++	.pointer = dcp_pcm_pointer,
++};
+ #endif
+ 
+ // Transitional workaround: for the chmap control TLV, advertise options
 diff --git a/drivers/gpu/drm/apple/dcp-firmware-test.c b/drivers/gpu/drm/apple/dcp-firmware-test.c
 index 87496e39f..594749247 100644
 --- a/drivers/gpu/drm/apple/dcp-firmware-test.c
@@ -1195,6 +1580,106 @@ index eaae4c7d0..98ecc74c1 100644
  				 !(internal && mode == FKEYS_IGNORE));
  		}
  		if (asc->iso_swap)
+diff --git a/drivers/hid/hid-magicmouse.c b/drivers/hid/hid-magicmouse.c
+index 82985c518..ec56eca4b 100644
+--- a/drivers/hid/hid-magicmouse.c
++++ b/drivers/hid/hid-magicmouse.c
+@@ -44,6 +44,10 @@ module_param(dump_tp26_frames, bool, 0644);
+ MODULE_PARM_DESC(dump_tp26_frames, "Log every Trackpad26 multi-touch frame as hex (debugging)");
+ MODULE_PARM_DESC(emulate_3button, "Emulate a middle button");
+ 
++static bool log_contacts;
++module_param(log_contacts, bool, 0644);
++MODULE_PARM_DESC(log_contacts, "Log what the trackpad reports about each contact and what is made of it (debugging)");
++
+ static int middle_button_start = -350;
+ static int middle_button_stop = +350;
+ 
+@@ -1412,6 +1416,43 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
+ 	return -1;
+ }
+ 
++/*
++ * One line per frame for log_contacts: the path mode, the button, and every
++ * contact with its id, state, class, touch size, pressure and movement. No
++ * positions: how a finger moves is enough to see a frame that got lost.
++ */
++static void magicmouse_mtp_log(struct hid_device *hdev, struct magicmouse_sc *msc,
++			       const struct tp_finger *f, unsigned int count,
++			       u8 buttons, int used, int click)
++{
++	static const char * const paths[] = {
++		[MTP_PATH_UNDECIDED] = "undecided",
++		[MTP_PATH_POSITION] = "position",
++		[MTP_PATH_ID] = "id",
++	};
++	char line[384];
++	int i, len = 0;
++
++	line[0] = 0;
++	for (i = 0; i < count; i++)
++		len += scnprintf(line + len, sizeof(line) - len,
++				 " [%u s%u c%u t%d p%d %d,%d]",
++				 magicmouse_mtp_contact_id(&f[i]),
++				 magicmouse_mtp_state(&f[i]),
++				 magicmouse_mtp_contact_class(&f[i]),
++				 le16_to_int(f[i].touch_major),
++				 le16_to_int(f[i].pressure),
++				 le16_to_int(f[i].rel_x), le16_to_int(f[i].rel_y));
++	if (used < 0)
++		hid_info(hdev, "contacts: %u DROPPED, paths %s%s, button %u%s\n", count,
++			 paths[msc->mtp_paths], msc->mtp_touch_states ? " declared" : "",
++			 buttons, line);
++	else
++		hid_info(hdev, "contacts: %u used %d, paths %s%s, button %u click %d%s\n",
++			 count, used, paths[msc->mtp_paths],
++			 msc->mtp_touch_states ? " declared" : "", buttons, click, line);
++}
++
+ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
+ 		struct hid_report *report, u8 *data, int size)
+ {
+@@ -1422,7 +1463,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
+ 	bool touch_states;
+ 	struct magicmouse_force_sample force = {};
+ 	unsigned int n_haptic = 0;
+-	int i, n, ret;
++	int i, n, ret, click;
+ 	u8 num_fingers, buttons;
+ 	size_t hdr_sz = sizeof(struct tp_header);
+ 	const size_t touch_sz = sizeof(struct tp_finger);
+@@ -1461,8 +1502,12 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
+ 	if (!msc->mtp_c1fe) {
+ 		if (!magicmouse_mtp_select_paths(&msc->mtp_paths, touch_states,
+ 						(const struct tp_finger *)(data + hdr_sz),
+-						num_fingers))
++						num_fingers)) {
++			if (unlikely(log_contacts))
++				magicmouse_mtp_log(hdev, msc, (void *)(data + hdr_sz),
++						   num_fingers, buttons, -1, 0);
+ 			return 0;
++		}
+ 
+ 		/* Process empty frames too, to retire the previous paths. */
+ 		touch_states = msc->mtp_paths != MTP_PATH_POSITION;
+@@ -1550,11 +1595,14 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
+ 	if (!msc->mtp_c1fe)
+ 		magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
+ 	/* The C1FE report carries no pressure to derive a click from. */
+-	input_report_key(input, BTN_MOUSE,
+-			 msc->mtp_c1fe ? buttons & 1 :
+-			 magicmouse_haptic_click(msc, &force, buttons & 1));
++	click = msc->mtp_c1fe ? buttons & 1 :
++		magicmouse_haptic_click(msc, &force, buttons & 1);
++	input_report_key(input, BTN_MOUSE, click);
+ 
+ 	input_sync(input);
++	if (unlikely(log_contacts))
++		magicmouse_mtp_log(hdev, msc, (void *)(data + hdr_sz), num_fingers,
++				   buttons, n, click);
+ 	return 1;
+ }
+ 
 diff --git a/drivers/iommu/apple-dart.c b/drivers/iommu/apple-dart.c
 index f6882a755..81574eb9e 100644
 --- a/drivers/iommu/apple-dart.c

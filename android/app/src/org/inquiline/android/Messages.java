@@ -120,12 +120,25 @@ final class Messages {
         return b.length >= at + 8 && new String(b, at, 8, StandardCharsets.ISO_8859_1).equals(with);
     }
 
-    /** What inq-recorder kept, oldest first, the newest KEEP bytes of it. A damaged segment is left out. */
-    static List<byte[]> recorded(byte[] b) {
+    /** The recorder's books of one kind of hardware each, by name. */
+    static Set<String> books(byte[] b) {
+        Set<String> out = new TreeSet<>();
+        for (int o = FIRST; o + SEG <= b.length; o += SEG) if (starts(b, o, "INQDET01")) out.add(book(b, o));
+        out.removeIf(n -> !n.matches("[A-Za-z ]+"));
+        return out;
+    }
+
+    private static String book(byte[] b, int o) {
+        String n = new String(b, o + 32, 24, StandardCharsets.ISO_8859_1);
+        return n.substring(0, (n + "\0").indexOf(0));
+    }
+
+    /** What inq-recorder kept, oldest first, the newest KEEP bytes of it. A damaged segment is left out. book: "" is Android itself. */
+    static List<byte[]> recorded(byte[] b, String book) {
         record Seg(long seq, long run, int at, int n) {}
         List<Seg> segs = new ArrayList<>();
         for (int o = FIRST; o + SEG <= b.length; o += SEG) {
-            if (!starts(b, o, "INQSEG01")) continue;
+            if (!(book.isEmpty() ? starts(b, o, "INQSEG01") : starts(b, o, "INQDET01") && book(b, o).equals(book))) continue;
             ByteBuffer h = ByteBuffer.wrap(b, o + 8, 24).order(ByteOrder.LITTLE_ENDIAN);
             long seq = h.getLong(), run = h.getLong(), n = h.getInt() & 0xffffffffL, crc = h.getInt() & 0xffffffffL;
             if (n > SEG - HEAD) continue;
@@ -160,7 +173,7 @@ final class Messages {
     static void write(File folder, String note, String about, byte[] b, Collection<String> secrets) throws Exception {
         ExecutorService run = Executors.newFixedThreadPool(Math.max(2, Runtime.getRuntime().availableProcessors() - 2));
         try {
-            List<byte[]> android = recorded(b);
+            List<byte[]> android = recorded(b, "");
             List<Future<Set<String>>> seen = new ArrayList<>();
             for (byte[] t : android)
                 seen.add(run.submit(() -> {
@@ -172,20 +185,25 @@ final class Messages {
             put(folder, "0 What happened.txt", clean(note, words));
             put(folder, "1 This Mac.txt", clean(about, words));
             // The recorder never splits a message between two segments, so each can be cleaned alone.
-            List<Future<byte[]>> clean = new ArrayList<>();
-            for (int i = 0; i < android.size(); i++) {
-                byte[] t = android.set(i, null);
-                clean.add(run.submit(() -> clean(new String(t, StandardCharsets.UTF_8), words).getBytes(StandardCharsets.UTF_8)));
-            }
-            if (!clean.isEmpty())
-                try (OutputStream o = new FileOutputStream(new File(folder, ANDROID))) {
-                    for (Future<byte[]> t : clean) o.write(t.get());
-                }
+            put(folder, ANDROID, android, words, run);
+            for (String n : books(b)) put(folder, "5 Details, " + n + ".txt", recorded(b, n), words, run);
             int n = 0;
             for (String t : starts(b))
                 put(folder, "3 Start of Android, " + (n++ == 0 ? "last" : "the one before") + ".txt", clean(t, words));
         } finally {
             run.shutdownNow();
+        }
+    }
+
+    private static void put(File folder, String name, List<byte[]> parts, List<String> words, ExecutorService run) throws Exception {
+        List<Future<byte[]>> clean = new ArrayList<>();
+        for (int i = 0; i < parts.size(); i++) {
+            byte[] t = parts.set(i, null);
+            clean.add(run.submit(() -> clean(new String(t, StandardCharsets.UTF_8), words).getBytes(StandardCharsets.UTF_8)));
+        }
+        if (clean.isEmpty()) return;
+        try (OutputStream o = new FileOutputStream(new File(folder, name))) {
+            for (Future<byte[]> t : clean) o.write(t.get());
         }
     }
 

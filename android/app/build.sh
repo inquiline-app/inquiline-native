@@ -17,5 +17,5 @@ cp $O/base.apk $O/u.apk; (cd $O/dex && jar uf ../u.apk classes.dex)
 "$H/apksigner" sign --key ${KEY:?}/container.pk8 --cert $KEY/container.x509.pem --v1-signing-enabled false --out $O/InquilineNative.apk $O/a.apk
 "$H/apksigner" verify --min-sdk-version 37 $O/InquilineNative.apk
 T=${NDK:?}/toolchains/llvm/prebuilt/linux-x86_64/bin
-$T/aarch64-linux-android35-clang -O2 -Wall -Wextra -Werror helper/inq-app-helper.c -o $O/inq-app-helper; $T/llvm-strip $O/inq-app-helper
+$T/aarch64-linux-android35-clang -O2 -Wall -Wextra -Werror helper/inq-app-helper.c -o $O/inq-app-helper -llog; $T/llvm-strip $O/inq-app-helper
 rm -f $O/{base,u,a}.apk $O/*.idsig $O/res.zip; ls -l $O

@@ -156,7 +156,7 @@ The Macs people have confirmed are under [Works on](#works-on). The others:
 
 Inquiline Native has no account and sends nothing about you on its own. The app connects to Google and Apple for the downloads, and to GitHub once a day to look for a new version. What Android itself sends to Google is up to Google and your settings in Android.
 
-**Report a Problem…** makes a report only when you ask, and sends it only when you press **Send**. It has the messages of Android and the installer, and your Mac's model and disk layout. The app takes out email addresses, names of networks and accounts, network addresses, places and serial numbers, and you can read the report before you send it. It goes to our server at Cloudflare, only the developer can read it, and it is deleted after 30 days. Until then these messages stay on your Mac, in a small unused part of Android's space where new ones replace the oldest. They aren't encrypted there.
+**Report a Problem…** makes a report only when you ask, and sends it only when you press **Send**. It has the messages of Android, its drivers and the installer, how busy the graphics were, and your Mac's model and disk layout. The app takes out email addresses, names of networks and accounts, network addresses, places and serial numbers, and you can read the report before you send it. It goes to our server at Cloudflare, only the developer can read it, and it is deleted after 30 days. Until then these messages stay on your Mac, in a small unused part of Android's space where new ones replace the oldest. They aren't encrypted there.
 
 ## How it works
 

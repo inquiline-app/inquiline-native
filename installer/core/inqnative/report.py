@@ -4,7 +4,8 @@ before sending. Nothing is sent here, and personal details are taken out first.
 None of this needs administrator rights: the app copies the one partition below with macOS's own tools.
 
 Android's part lies in "recovery_a", which Google's image leaves empty: the kernel's first messages of the last two
-starts (inqinit) and behind them a ring of what Android and the kernel said, newest over oldest (inq-recorder).
+starts (inqinit) and behind them a ring of what Android and the kernel said, newest over oldest (inq-recorder). What the
+drivers of one kind of hardware say in detail has a small ring of its own, a "book".
 """
 import os, re, struct, subprocess, tarfile, time, zlib
 from pathlib import Path
@@ -30,13 +31,20 @@ def starts(b):
         out.append("\n".join(lines))
     return out
 
-def recorded(b, keep=KEEP):
-    """What inq-recorder kept, oldest first, the newest `keep` bytes of it. A damaged segment is left out."""
+def _book(b, o):
+    return b[o + 32:o + 56].split(b"\0")[0].decode("latin-1") if b[o:o + 8] == b"INQDET01" else ""
+
+def books(b):
+    """The names of the books in it."""
+    return sorted(n for n in {_book(b, o) for o in range(FIRST, len(b) - SEG + 1, SEG)} if re.fullmatch("[A-Za-z ]+", n))
+
+def recorded(b, keep=KEEP, book=""):
+    """What inq-recorder kept, oldest first, the newest `keep` bytes of it. A damaged segment is left out. book: "" is Android itself."""
     segs = []
     for o in range(FIRST, len(b) - SEG + 1, SEG):
         magic, seq, run, n, crc = struct.unpack_from("<8sQQII", b, o)
         z = b[o + HEAD:o + HEAD + n]
-        if magic == b"INQSEG01" and n <= SEG - HEAD and zlib.crc32(z) == crc:
+        if magic == (b"INQDET01" if book else b"INQSEG01") and _book(b, o) == book and n <= SEG - HEAD and zlib.crc32(z) == crc:
             segs.append((seq, run, z))
     out, size, last = [], 0, None
     for seq, run, z in sorted(segs, reverse=True):
@@ -118,6 +126,8 @@ def write(out, app="", logs=None, home=None, b=None, extra=(), note=""):
         put("2 Android.txt", android and "Times are in UTC.\n" + android)
         for n, t in enumerate(kernel):
             put(f"3 Start of Android, {'last' if n == 0 else 'the one before'}.txt", t)
+        for n in books(b):
+            put(f"5 Details, {n}.txt", "Times are in UTC.\n" + recorded(b, book=n))
     events.step("mac")
     files = [*sorted(Path(logs).glob("*.log")), *map(Path, extra)] if logs else [*map(Path, extra)]
     for p in files:

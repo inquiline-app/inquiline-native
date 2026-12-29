@@ -112,7 +112,7 @@ index 0d2bf67c..9d27fe28 100644
    private:
      ChildInterface<ITelephony> mTelephony;
 diff --git a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
-index cc20b441..29cd58d5 100644
+index cc20b441..b849d689 100644
 --- a/audio/aidl/default/include/core-impl/StreamPrimary.h
 +++ b/audio/aidl/default/include/core-impl/StreamPrimary.h
 @@ -17,6 +17,8 @@
@@ -148,7 +148,16 @@ index cc20b441..29cd58d5 100644
  
    protected:
      std::vector<alsa::DeviceProfile> getDeviceProfiles() override;
-@@ -69,7 +81,13 @@ class StreamPrimary : public StreamAlsaNonBlock {
+@@ -63,14 +75,24 @@ class StreamPrimary : public StreamAlsaNonBlock {
+     static bool useStubStream(bool isInput,
+                               const ::aidl::android::media::audio::common::AudioDevice& device);
+ 
+-    bool isStubStreamOnWorker() const { return mCurrAlsaDeviceId == kStubDeviceId; }
++    bool isStubStreamOnWorker() const {
++        return mCurrAlsaDeviceId == kStubDeviceId || mOutputUnavailable;
++    }
+ 
+     DriverStubImpl mStubDriver;
      mutable std::mutex mLock;
      AlsaDeviceId mAlsaDeviceId GUARDED_BY(mLock) = kStubDeviceId;
  
@@ -160,8 +169,11 @@ index cc20b441..29cd58d5 100644
      // Used by the worker thread only.
 +    std::unique_ptr<void, void (*)(void*)> mSuppressor{nullptr, nullptr};
      AlsaDeviceId mCurrAlsaDeviceId = kStubDeviceId;
++    // The output device did not open: the stream plays into nothing until the next start.
++    bool mOutputUnavailable = false;
  };
  
+ class StreamInPrimary final : public StreamIn, public StreamPrimary, public StreamInHwGainHelper {
 diff --git a/audio/aidl/default/primary/PrimaryMixer.h b/audio/aidl/default/primary/PrimaryMixer.h
 index 760d42f3..4df8ea7c 100644
 --- a/audio/aidl/default/primary/PrimaryMixer.h
@@ -183,7 +195,7 @@ index 760d42f3..4df8ea7c 100644
      static PrimaryMixer& getInstance();
  
 diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
-index cbcefde7..770e568d 100644
+index cbcefde7..143c98fe 100644
 --- a/audio/aidl/default/primary/StreamPrimary.cpp
 +++ b/audio/aidl/default/primary/StreamPrimary.cpp
 @@ -16,11 +16,15 @@
@@ -287,7 +299,25 @@ index cbcefde7..770e568d 100644
      return isStubStreamOnWorker() ? mStubDriver.standby() : StreamAlsaNonBlock::standby();
  }
  
-@@ -89,10 +151,31 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+@@ -80,19 +142,47 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+     if (shutdownAlsaStream) {
+         StreamAlsaNonBlock::shutdown();  // Close currently opened ALSA devices.
+     }
++    mOutputUnavailable = false;
+     if (isStub) {
+         return mStubDriver.start();
+     }
+-    RETURN_STATUS_IF_ERROR(StreamAlsaNonBlock::start());
+-    return ::android::OK;
++    const ::android::status_t status = StreamAlsaNonBlock::start();
++    if (status == ::android::OK || mIsInput) return status;
++    // An error would end the stream for good, also for the device it is moved to next.
++    // Playback goes on without sound, as it does when a device fails while it plays.
++    LOG(ERROR) << __func__ << ": output device did not open: " << status;
++    StreamAlsaNonBlock::shutdown();
++    mOutputUnavailable = true;
++    return mStubDriver.start();
+ }
  
  ::android::status_t StreamPrimary::transfer(void* buffer, size_t frameCount,
                                              size_t* actualFrameCount, int32_t* latencyMs) {
@@ -320,7 +350,7 @@ index cbcefde7..770e568d 100644
  }
  
  ::android::status_t StreamPrimary::refinePosition(StreamDescriptor::Position* position) {
-@@ -128,6 +211,46 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+@@ -128,6 +218,46 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
      return StreamAlsaNonBlock::setConnectedDevices(devices);
  }
  
@@ -367,7 +397,7 @@ index cbcefde7..770e568d 100644
  std::vector<alsa::DeviceProfile> StreamPrimary::getDeviceProfiles() {
      return {alsa::DeviceProfile{.card = mCurrAlsaDeviceId.first,
                                  .device = mCurrAlsaDeviceId.second,
-@@ -144,6 +267,13 @@ bool StreamPrimary::isStubStream() {
+@@ -144,6 +274,13 @@ bool StreamPrimary::isStubStream() {
  // static
  StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
          const std::vector<AudioDevice>& devices) {
