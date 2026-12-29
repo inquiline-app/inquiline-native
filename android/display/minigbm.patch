@@ -1,0 +1,228 @@
+diff --git a/drv.c b/drv.c
+index 4f5f74a..276d32f 100644
+--- a/drv.c
++++ b/drv.c
+@@ -49,6 +49,7 @@ extern const struct backend backend_vc4;
+ #endif
+ 
+ // Dumb / generic drivers
++extern const struct backend backend_apple;
+ extern const struct backend backend_evdi;
+ extern const struct backend backend_marvell;
+ extern const struct backend backend_mediatek;
+@@ -81,6 +82,7 @@ static const struct backend *drv_backend_list[] = {
+ #ifdef DRV_XE
+ 	&backend_xe,
+ #endif
++	&backend_apple,
+ 	&backend_evdi,	    &backend_komeda,	&backend_marvell, &backend_mediatek,
+ 	&backend_meson,	    &backend_nouveau,	&backend_radeon,  &backend_rockchip,
+ 	&backend_sun4i_drm, &backend_synaptics, &backend_udl,	  &backend_virtgpu,
+diff --git a/dumb_driver.c b/dumb_driver.c
+index 98c9ba7..ecccc24 100644
+--- a/dumb_driver.c
++++ b/dumb_driver.c
+@@ -5,6 +5,15 @@
+  */
+ 
+ #include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <xf86drm.h>
++
++#include "external/dma-buf.h"
++#include "external/dma-heap.h"
+ 
+ #include "drv_helpers.h"
+ #include "drv_priv.h"
+@@ -65,6 +74,187 @@ static int dumb_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t
+ 	return -EINVAL;
+ }
+ 
++/*
++ * Apple's video decoder (drivers/media/platform/apple/avd) keeps the compressed
++ * reference picture and its motion data behind the linear picture, in the same
++ * buffer. The sizes follow fill_comp() and the adjust_decoded_fmt() callbacks
++ * there; the decoder refuses a buffer that is too small.
++ */
++static uint64_t apple_tiles_size(uint32_t width, uint32_t height, uint32_t tile, uint32_t cpp,
++				 uint32_t meta_bytes)
++{
++	uint64_t tiles_w = DIV_ROUND_UP(width, tile), tiles_h = DIV_ROUND_UP(height, tile);
++	uint64_t meta_w = 1, meta_h = 1;
++
++	while (meta_w < tiles_w)
++		meta_w <<= 1;
++	while (meta_h < tiles_h)
++		meta_h <<= 1;
++	return tiles_w * tiles_h * tile * tile * cpp + ALIGN(meta_w * meta_h * meta_bytes, 16);
++}
++
++/*
++ * The display driver's own memory is mapped uncached, and the CPU reads that
++ * some forty times slower. What the CPU will read often (a software encoder's
++ * input, a picture copied by an app) comes from Android's system heap instead:
++ * cached, with the usual dma-buf calls around each access. The layout stays
++ * the one the display driver gave the buffer.
++ */
++static int apple_bo_to_heap(struct bo *bo)
++{
++	struct dma_heap_allocation_data heap = {
++		.len = bo->meta.total_size,
++		.fd_flags = O_RDWR | O_CLOEXEC,
++	};
++	struct drm_prime_handle prime = { 0 };
++	int fd, ret;
++
++	fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -errno;
++	ret = ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &heap) ? -errno : 0;
++	close(fd);
++	if (ret)
++		return ret;
++
++	prime.fd = heap.fd;
++	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) ? -errno : 0;
++	close(heap.fd);
++	if (ret)
++		return ret;
++
++	drv_dumb_bo_destroy(bo);
++	bo->handle.u32 = prime.handle;
++	return 0;
++}
++
++static int apple_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
++			   uint64_t use_flags)
++{
++	struct drm_mode_create_dumb create_dumb = { 0 };
++	uint64_t size, motion;
++
++	if (format != DRM_FORMAT_NV12 || !(use_flags & BO_USE_HW_VIDEO_DECODER)) {
++		int ret;
++
++		/*
++		 * The GPU wants each plane to start, and end, on 128 bytes. Android's YV12 has no
++		 * room between its planes, so only the stride can provide that: 256 bytes, and with
++		 * it 128 for the two half-width planes, do for every height.
++		 */
++		if (drv_num_planes_from_format(format) > 1)
++			width = ALIGN(width, 256);
++		ret = drv_dumb_bo_create(bo, width, height, format, use_flags);
++
++		if (!ret && (use_flags & BO_USE_SW_READ_OFTEN) && apple_bo_to_heap(bo))
++			drv_logi("no cached memory for this buffer, CPU reads will be slow\n");
++		return ret;
++	}
++
++	width = ALIGN(width, 64);
++	height = ALIGN(height, 16);
++
++	size = (uint64_t)width * height * 3 / 2;
++	size += apple_tiles_size(width, height, 32, 1, 32);
++	size += apple_tiles_size(width / 2, height / 2, 16, 2, 8);
++	/* H.264 keeps the most motion data of all codecs: 128 bytes a macroblock. */
++	motion = (uint64_t)(width / 16 + 1) * (height / 16 + 1) * 128;
++	size = ALIGN(size, 256) + ALIGN(motion, 256);
++
++	create_dumb.width = width;
++	create_dumb.height = DIV_ROUND_UP(size, width);
++	create_dumb.bpp = 8;
++	if (drmIoctl(bo->drv->fd, DRM_IOCTL_MODE_CREATE_DUMB, &create_dumb)) {
++		drv_loge("DRM_IOCTL_MODE_CREATE_DUMB failed (%d, %d)\n", bo->drv->fd, errno);
++		return -errno;
++	}
++
++	drv_bo_from_format(bo, create_dumb.pitch, 1, height, format);
++	bo->handle.u32 = create_dumb.handle;
++	bo->meta.total_size = create_dumb.size;
++	return 0;
++}
++
++/* The display driver maps only its own memory; a heap buffer is mapped, and kept, by its file. */
++static void *apple_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
++{
++	struct drm_mode_map_dumb map_dumb = { .handle = bo->handle.u32 };
++	void *addr;
++	int fd;
++
++	if (!drmIoctl(bo->drv->fd, DRM_IOCTL_MODE_MAP_DUMB, &map_dumb))
++		return drv_dumb_bo_map(bo, vma, map_flags);
++
++	fd = drv_prime_bo_export(bo, 0);
++	if (fd < 0)
++		return MAP_FAILED;
++	vma->length = bo->meta.total_size;
++	addr = mmap(NULL, vma->length, drv_get_prot(map_flags), MAP_SHARED, fd, 0);
++	if (addr == MAP_FAILED)
++		close(fd);
++	else
++		vma->priv = (void *)(intptr_t)(fd + 1);
++	return addr;
++}
++
++static int apple_bo_unmap(struct bo *bo, struct vma *vma)
++{
++	int ret = drv_bo_munmap(bo, vma);
++
++	if (vma->priv)
++		close((int)(intptr_t)vma->priv - 1);
++	vma->priv = NULL;
++	return ret;
++}
++
++static int apple_bo_sync(struct mapping *mapping, uint64_t edge)
++{
++	struct dma_buf_sync sync = { .flags = edge };
++
++	if (!mapping->vma->priv)
++		return 0;
++	if (mapping->vma->map_flags & BO_MAP_READ)
++		sync.flags |= DMA_BUF_SYNC_READ;
++	if (mapping->vma->map_flags & BO_MAP_WRITE)
++		sync.flags |= DMA_BUF_SYNC_WRITE;
++	return drmIoctl((int)(intptr_t)mapping->vma->priv - 1, DMA_BUF_IOCTL_SYNC, &sync) ? -errno
++											   : 0;
++}
++
++static int apple_bo_invalidate(struct bo *bo, struct mapping *mapping)
++{
++	return apple_bo_sync(mapping, DMA_BUF_SYNC_START);
++}
++
++static int apple_bo_flush(struct bo *bo, struct mapping *mapping)
++{
++	return apple_bo_sync(mapping, DMA_BUF_SYNC_END);
++}
++
++/* Unlike the other dumb drivers' displays, Apple's shows NV12 itself. */
++static int apple_driver_init(struct driver *drv)
++{
++	int ret = dumb_driver_init(drv);
++
++	drv_modify_combination(drv, DRM_FORMAT_NV12, &LINEAR_METADATA, BO_USE_SCANOUT);
++	return ret;
++}
++
++const struct backend backend_apple = {
++	.name = "apple",
++	.init = apple_driver_init,
++	.bo_create = apple_bo_create,
++	.bo_create_with_modifiers = dumb_bo_create_with_modifiers,
++	.bo_destroy = drv_dumb_bo_destroy,
++	.bo_import = drv_prime_bo_import,
++	.bo_export = drv_prime_bo_export,
++	.bo_map = apple_bo_map,
++	.bo_unmap = apple_bo_unmap,
++	.bo_invalidate = apple_bo_invalidate,
++	.bo_flush = apple_bo_flush,
++	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
++};
++
+ INIT_DUMB_DRIVER(evdi)
+ INIT_DUMB_DRIVER(komeda)
+ INIT_DUMB_DRIVER(marvell)

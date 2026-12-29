@@ -110,11 +110,51 @@ index 12e0b487e..34bcaf94e 100644
  	bioset_exit(&enc_bio_set);
  out:
  	return err;
+diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
+index 52583b267..81410dcb3 100644
+--- a/drivers/gpu/drm/apple/apple_drv.c
++++ b/drivers/gpu/drm/apple/apple_drv.c
+@@ -3147,7 +3147,8 @@ static int apple_probe_per_dcp(struct device *dev,
+ 							plane_type, interchange,
+ 							supports_premultiplied,
+ 							dcp_is_ext26(dcp_data),
+-							element_geometry);
++							element_geometry,
++							dcp_data->hw.rgb_scanout_only);
+ 		}
+ 		if (IS_ERR(planes[zpos]))
+ 			return PTR_ERR(planes[zpos]);
+diff --git a/drivers/gpu/drm/apple/dcp-firmware-test.c b/drivers/gpu/drm/apple/dcp-firmware-test.c
+index 87496e39f..594749247 100644
+--- a/drivers/gpu/drm/apple/dcp-firmware-test.c
++++ b/drivers/gpu/drm/apple/dcp-firmware-test.c
+@@ -2151,6 +2151,9 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
+ 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
+ 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
++	/* The external pipe refuses YCbCr surfaces, the panel takes them. */
++	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.rgb_scanout_only);
++	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t8140.rgb_scanout_only);
+ 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
+ 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
+ 
 diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
-index 6aded01a0..a7d49f366 100644
+index 6aded01a0..adaa2f391 100644
 --- a/drivers/gpu/drm/apple/dcp-internal.h
 +++ b/drivers/gpu/drm/apple/dcp-internal.h
-@@ -1804,6 +1804,9 @@ struct apple_dcp {
+@@ -687,6 +687,11 @@ struct apple_dcp_hw_data {
+ 	 * dcp_supports_interchange().
+ 	 */
+ 	bool linear_scanout_only;
++	/*
++	 * The firmware refuses every swap whose surface is YCbCr: advertise RGB
++	 * formats only, see apple_plane_init().
++	 */
++	bool rgb_scanout_only;
+ 	/*
+ 	 * The firmware takes exactly one surface per swap, unscaled and
+ 	 * covering the whole frame, and refuses the swap otherwise: it cannot
+@@ -1804,6 +1809,9 @@ struct apple_dcp {
  	 */
  	atomic_t boot_scanout_state;
  
@@ -125,7 +165,7 @@ index 6aded01a0..a7d49f366 100644
  	bool crc_enabled;
  
 diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
-index 172539e68..edbe8223a 100644
+index 172539e68..8d43cee48 100644
 --- a/drivers/gpu/drm/apple/dcp.c
 +++ b/drivers/gpu/drm/apple/dcp.c
 @@ -7843,6 +7843,36 @@ int dcp_typec_prepare_route(struct apple_dcp *dcp)
@@ -252,6 +292,15 @@ index 172539e68..edbe8223a 100644
  		of_node_put(panel_np);
  		/* Read target metadata for H17P and desktop firmware alike. */
  		dcp_panel_read_adt(dcp);
+@@ -19694,6 +19790,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
+ 	.s2r_layout = &dcp_s2r_t8140_ext,
+ 	/* "External display only supports linear formats" */
+ 	.linear_scanout_only = true,
++	/* "No YCbCr support on external display" */
++	.rgb_scanout_only = true,
+ 	/* "no blend support on external display", "full frame is required" */
+ 	.single_full_frame = true,
+ 	.ext_failsafe = true,
 diff --git a/drivers/gpu/drm/apple/dcp_backlight.c b/drivers/gpu/drm/apple/dcp_backlight.c
 index 8674a2697..efcc77f30 100644
 --- a/drivers/gpu/drm/apple/dcp_backlight.c
@@ -268,6 +317,49 @@ index 8674a2697..efcc77f30 100644
  	return actual;
  }
  
+diff --git a/drivers/gpu/drm/apple/epic/dpavservep-identity-test.c b/drivers/gpu/drm/apple/epic/dpavservep-identity-test.c
+index 5bc8c8d6b..d6fa8ee3c 100644
+--- a/drivers/gpu/drm/apple/epic/dpavservep-identity-test.c
++++ b/drivers/gpu/drm/apple/epic/dpavservep-identity-test.c
+@@ -54,8 +54,13 @@ static const struct dpavid_case dpavid_cases[] = {
+ 	  "DCPDP13Service", 0, 3, true },
+ 	{ "v2 ep 0x2a: DP13 unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
+ 	  DPAVID_NAME, "DCPDP13Service", 0, 1, true },
++	/* M5 Pro (T6050 dcpext1), USB-C to HDMI adapter, firmware 27.2: EPICUnit 0. */
+ 	{ "v2 ep 0x2a: DP2HDMI unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+-	  "AppleDCPDP2HDMI", 0, 3, false },
++	  "AppleDCPDP2HDMI", 0, 1, true },
++	{ "v2 ep 0x2a: DP2HDMI unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
++	  DPAVID_NAME, "AppleDCPDP2HDMI", 0, 5, true },
++	{ "v2 ep 0x2a: DP2HDMI unit != channel", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
++	  "AppleDCPDP2HDMI", 2, 3, false },
+ 	{ "v2 ep 0x2a: channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+ 	  "DCPDP13Service", 0, 0, false },
+ 	{ "v2 ep 0x2a: channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+diff --git a/drivers/gpu/drm/apple/epic/dpavservep.c b/drivers/gpu/drm/apple/epic/dpavservep.c
+index b2ce4d51a..5c30f47f0 100644
+--- a/drivers/gpu/drm/apple/epic/dpavservep.c
++++ b/drivers/gpu/drm/apple/epic/dpavservep.c
+@@ -85,13 +85,14 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
+ 		return unit == 0 && READ_ONCE(service->ep->dcp->dptx_tunnel);
+ 	/*
+ 	 * H17P's lower-case interface-id is dynamic, not a physical-port unit.
+-	 * The M4 Pro's external processor announces its USB-C displays'
+-	 * DCPDP13Service with EPICUnit 0 instead, whatever the interface-id.
++	 * External processors announce their USB-C displays with EPICUnit 0
++	 * instead, whatever the interface-id: DCPDP13Service on the M4 Pro,
++	 * AppleDCPDP2HDMI for a USB-C to HDMI adapter on the M5 Pro.
+ 	 */
+ 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
+-		return (!strcmp(class, "AppleDCPDP2HDMI") && unit == service->channel) ||
+-			(!strcmp(class, "DCPDP13Service") &&
+-			 (!unit || unit == service->channel));
++		return (!strcmp(class, "AppleDCPDP2HDMI") ||
++			!strcmp(class, "DCPDP13Service")) &&
++			(!unit || unit == service->channel);
+ 	/*
+ 	 * Firmware 27 names DP-to-HDMI converter AV services after their part
+ 	 * (MCDP29xx on M2 Mac mini HDMI and USB-C adapters, PS186 on USB-C to
 diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
 index 6db7aee4a..45e7e60c1 100644
 --- a/drivers/gpu/drm/apple/iomfb_template.c
@@ -312,6 +404,138 @@ index 6db7aee4a..45e7e60c1 100644
  }
  
  TRAMPOLINE_VOID(trampoline_nop, dcpep_cb_nop);
+diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
+index a87473440..ca12a924e 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27_test.c
++++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
+@@ -3858,10 +3858,12 @@ static struct v27_overlay_test *v27_overlay_init(struct kunit *test)
+ 
+ 	/* As apple_probe_per_dcp() makes them for a pipe that offers XRGB. */
+ 	t->primary = apple_plane_init(drm, 1, 0, true, true, false, false,
+-				      DRM_PLANE_TYPE_PRIMARY, true, true, false, true);
++				      DRM_PLANE_TYPE_PRIMARY, true, true, false, true,
++				      false);
+ 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->primary);
+ 	t->overlay = apple_plane_init(drm, 1, 1, true, true, false, false,
+-				      DRM_PLANE_TYPE_OVERLAY, true, true, false, true);
++				      DRM_PLANE_TYPE_OVERLAY, true, true, false, true,
++				      false);
+ 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->overlay);
+ 	crtc = drmm_kzalloc(drm, sizeof(*crtc), GFP_KERNEL);
+ 	KUNIT_ASSERT_NOT_NULL(test, crtc);
+@@ -4043,6 +4045,39 @@ static void v27_notification_callbacks_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
+ }
+ 
++/* A pipe whose firmware refuses YCbCr surfaces offers none; the RGB formats stay. */
++static void v27_rgb_only_planes_test(struct kunit *test)
++{
++	static const enum drm_plane_type types[] = {
++		DRM_PLANE_TYPE_PRIMARY, DRM_PLANE_TYPE_OVERLAY,
++	};
++	struct v27_overlay_test *t = v27_overlay_init(test);
++	struct drm_plane *full, *rgb;
++	unsigned int i, j, num_rgb;
++
++	for (i = 0; i < ARRAY_SIZE(types); i++) {
++		full = types[i] == DRM_PLANE_TYPE_PRIMARY ? t->primary : t->overlay;
++		KUNIT_EXPECT_TRUE(test, drm_plane_has_format(full, DRM_FORMAT_NV12,
++							     DRM_FORMAT_MOD_LINEAR));
++
++		rgb = apple_plane_init(&t->drm, 1, 0, true, true, false, false, types[i],
++				       false, true, false, true, true);
++		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, rgb);
++
++		num_rgb = 0;
++		for (j = 0; j < full->format_count; j++) {
++			u32 format = full->format_types[j];
++			bool is_rgb = !drm_format_info(format)->is_yuv;
++
++			num_rgb += is_rgb;
++			KUNIT_EXPECT_EQ_MSG(test, drm_plane_has_format(rgb, format,
++								       DRM_FORMAT_MOD_LINEAR),
++					    is_rgb, "%p4cc", &format);
++		}
++		KUNIT_EXPECT_EQ(test, rgb->format_count, num_rgb);
++	}
++}
++
+ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_complete_table_admits_test),
+ 	KUNIT_CASE(v27_unusable_table_refuses_test),
+@@ -4105,6 +4140,7 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
+ 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
+ 	KUNIT_CASE(v27_overlay_over_xrgb_test),
++	KUNIT_CASE(v27_rgb_only_planes_test),
+ 	KUNIT_CASE(v27_dfb_register_reply_test),
+ 	KUNIT_CASE(v27_notification_callbacks_test),
+ 	{}
+diff --git a/drivers/gpu/drm/apple/plane.c b/drivers/gpu/drm/apple/plane.c
+index a59ea4b74..f6c038f47 100644
+--- a/drivers/gpu/drm/apple/plane.c
++++ b/drivers/gpu/drm/apple/plane.c
+@@ -2731,11 +2731,20 @@ VISIBLE_IF_KUNIT const u32 *apple_plane_primary_formats(bool supports_l10r,
+ 	return dcp_primary_formats_12_x;
+ }
+ 
++/* The number of RGB formats in @fmts: every list has its YCbCr formats last. */
++static u32 apple_plane_num_rgb_formats(const u32 *fmts, u32 num_fmts)
++{
++	while (num_fmts && drm_format_info(fmts[num_fmts - 1])->is_yuv)
++		num_fmts--;
++	return num_fmts;
++}
++
+ /*
+  * @xrgb_is_alpha: the firmware blends XRGB's X byte as alpha.
+  * @xrgb_opaque_x: the DCP sends the property that makes its pipe take X as
+  * opaque, verified for its build (iomfb_v27_opaque_x_offers_xrgb()), so
+  * XRGB is offered all the same.
++ * @rgb_only: the firmware refuses YCbCr surfaces, so none are offered.
+  */
+ struct drm_plane *apple_plane_init(struct drm_device *dev,
+ 				   unsigned long possible_crtcs,
+@@ -2747,7 +2756,7 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
+ 				   enum drm_plane_type type,
+ 				   bool interchange,
+ 				   bool premultiplied, bool native26,
+-				   bool element_geometry)
++				   bool element_geometry, bool rgb_only)
+ {
+ 	const struct drm_plane_funcs *funcs = element_geometry ?
+ 		&apple_plane_funcs_eg : &apple_plane_funcs;
+@@ -2763,6 +2772,8 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
+ 						   supports_xrgb2101010,
+ 						   xrgb_is_alpha, xrgb_opaque_x,
+ 						   native26, &num_fmts);
++		if (rgb_only)
++			num_fmts = apple_plane_num_rgb_formats(fmts, num_fmts);
+ 		plane = drmm_universal_plane_alloc(dev, struct apple_plane, base, possible_crtcs,
+ 				       funcs, fmts, num_fmts,
+ 				       interchange ? format_modifiers : format_modifiers_no_ix,
+@@ -2777,6 +2788,8 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
+ 			fmts = dcp_overlay_formats_12_x;
+ 			num_fmts = ARRAY_SIZE(dcp_overlay_formats_12_x);
+ 		}
++		if (rgb_only)
++			num_fmts = apple_plane_num_rgb_formats(fmts, num_fmts);
+ 		plane = drmm_universal_plane_alloc(dev, struct apple_plane, base, possible_crtcs,
+ 				       funcs, fmts, num_fmts,
+ 				       interchange ? format_modifiers : format_modifiers_no_ix,
+diff --git a/drivers/gpu/drm/apple/plane.h b/drivers/gpu/drm/apple/plane.h
+index 3f651f584..ecde3995c 100644
+--- a/drivers/gpu/drm/apple/plane.h
++++ b/drivers/gpu/drm/apple/plane.h
+@@ -125,7 +125,7 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
+ 				   enum drm_plane_type type,
+ 				   bool interchange,
+ 				   bool premultiplied, bool native26,
+-				   bool element_geometry);
++				   bool element_geometry, bool rgb_only);
+ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
+ 					 unsigned long possible_crtcs,
+ 					 u32 iomfb_surf,
 diff --git a/drivers/gpu/drm/apple/systemep.c b/drivers/gpu/drm/apple/systemep.c
 index b8c1d5860..565275673 100644
 --- a/drivers/gpu/drm/apple/systemep.c
@@ -337,6 +561,537 @@ index b8c1d5860..565275673 100644
  	/* H17G publishes no NITS property; its first report registers the device. */
  	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
  	    dcp_has_panel(dcp) && !dcp->brightness.bl_dev && dcp->brightness.maximum > 0)
+diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
+index 4ffd8736f..8b1a24619 100644
+--- a/drivers/gpu/drm/aurora/aurora_core.rs
++++ b/drivers/gpu/drm/aurora/aurora_core.rs
+@@ -8162,7 +8162,7 @@ fn write_str(&mut self, s: &str) -> core::fmt::Result {
+         eqs!(unsup.util_status => STATS_UNSUPPORTED);
+         eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
+         eqs!(unsup.busy_status => STATS_UNSUPPORTED);
+-        checks!(!unsup.util_supported);
++        eqs!(unsup.source => crate::fw::UtilSource::Unsupported);
+ 
+         /* Verify populated power_mw and temperature_raw formatting. */
+         let mut with_pt = snap;
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+index 3b6ee7786..052989c01 100644
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -5381,6 +5381,65 @@ fn stats_quality(status: u32) -> &'static str {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum UtilSource {
++    Unsupported,
++    Statistics,
++    Controller,
++}
++
++/// The firmware tick stops when the GPU idles. Use the same 100 ms reporting
++/// window as drm/asahi so we do not report zero between ordinary frames.
++const IDLE_NS: u64 = 100_000_000;
++
++/// Track the power tick under the existing PMP activity lock. All slot owners
++/// share the controller. There is no per-client or per-engine split.
++#[derive(Default)]
++pub(crate) struct GpuActivity {
++    pub(crate) busy: bool,
++    pub(crate) idle_since: Option<u64>,
++    restart: Option<u32>,
++    seen: Option<(u32, u64)>,
++}
++
++impl GpuActivity {
++    fn idle(&self, now: u64) -> bool {
++        !self.busy && self.idle_since.is_none_or(|at| now.saturating_sub(at) >= IDLE_NS)
++    }
++
++    pub(crate) fn begin(&mut self, now: u64, sequence: impl FnOnce() -> u32) {
++        if self.idle(now) {
++            self.restart = Some(sequence());
++            self.seen = None;
++        }
++    }
++
++    /// Reject a tick from before this burst, or one that stopped advancing.
++    pub(crate) fn sample(
++        &mut self, now: u64, tick: Option<(u32, [u32; 4])>,
++    ) -> Option<[u32; 4]> {
++        let (seq, mut words) = tick?;
++        if self.idle(now) {
++            words[0] = 0;
++            words[3] = 0;
++        } else {
++            if self.restart == Some(seq) {
++                return None;
++            }
++            self.restart = None;
++            match self.seen {
++                Some((prev, at)) if prev == seq => {
++                    if now.saturating_sub(at) >= IDLE_NS {
++                        return None;
++                    }
++                }
++                _ => self.seen = Some((seq, now)),
++            }
++        }
++        Some(words)
++    }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct AgxStatsSnapshot {
+     pub(crate) util_status: u32,
+@@ -5395,21 +5454,91 @@ pub(crate) struct AgxStatsSnapshot {
+     pub(crate) busy_ns: u64,
+     pub(crate) power_mw: Option<u32>,
+     pub(crate) temperature_raw: Option<u32>,
+-    pub(crate) util_supported: bool,
++    pub(crate) source: UtilSource,
+     pub(crate) util_samples: u64,
+     pub(crate) util_host_ns: u64,
+ }
+ 
+ impl AgxStatsSnapshot {
++    const UNSUPPORTED: Self = Self {
++        util_status: STATS_UNSUPPORTED,
++        tiler: 0,
++        renderer: 0,
++        device: 0,
++        pstate_status: STATS_UNSUPPORTED,
++        pstate: 0,
++        requested_frequency_hz: None,
++        achieved_frequency_hz: 0,
++        busy_status: STATS_UNSUPPORTED,
++        busy_ns: 0,
++        power_mw: None,
++        temperature_raw: None,
++        source: UtilSource::Unsupported,
++        util_samples: 0,
++        util_host_ns: 0,
++    };
++
++    /// The controller reports state and target independently. Its target is
++    /// a time-weighted average of adjacent operating points, in hundredths.
++    pub(crate) fn controller(
++        tick: Option<[u32; 4]>, top: u32, hz: impl Fn(u32) -> u64,
++    ) -> Self {
++        let mut out = Self { source: UtilSource::Controller, ..Self::UNSUPPORTED };
++        let Some([busy, state, target, mw]) = tick else {
++            out.util_status = STATS_STALE;
++            out.pstate_status = STATS_STALE;
++            return out;
++        };
++        out.power_mw = Some(if state == 0 { 0 } else { mw });
++        out.util_status = STATS_UNAVAILABLE;
++        out.pstate_status = STATS_UNAVAILABLE;
++        if state == 0 || busy <= 100 {
++            out.device = if state == 0 { 0 } else { busy };
++            out.util_status = STATS_VALID;
++        }
++        if state <= top {
++            out.pstate = state;
++            out.achieved_frequency_hz = hz(state);
++            out.pstate_status = STATS_VALID;
++        }
++        if target <= top.saturating_mul(100) {
++            let lo = target / 100;
++            let part = u64::from(target % 100);
++            let base = hz(lo);
++            out.requested_frequency_hz = Some(if part == 0 {
++                base
++            } else {
++                base + (hz(lo + 1) - base) * part / 100
++            });
++        }
++        out
++    }
++
++    pub(crate) fn clock(&self, max: u64) -> Option<(Option<u64>, u64)> {
++        let current = (self.pstate_status == STATS_VALID
++            && (self.achieved_frequency_hz != 0 || self.pstate == 0))
++            .then_some(self.achieved_frequency_hz);
++        (max != 0).then_some((current, max))
++    }
++
+     pub(crate) fn write<W: core::fmt::Write>(&self, w: &mut W) -> core::fmt::Result {
+         writeln!(w, "utilisation_status {}", stats_quality(self.util_status))?;
+-        if self.util_status == STATS_VALID {
++        let controller = self.source == UtilSource::Controller;
++        let missing = if controller && self.util_status == STATS_STALE {
++            "stale"
++        } else {
++            "unsupported"
++        };
++        if self.util_status == STATS_VALID && !controller {
+             writeln!(w, "util_tiler_percent {}", self.tiler)?;
+             writeln!(w, "util_renderer_percent {}", self.renderer)?;
+-            writeln!(w, "util_device_percent {}", self.device)?;
+         } else {
+             writeln!(w, "util_tiler_percent unsupported")?;
+             writeln!(w, "util_renderer_percent unsupported")?;
++        }
++        if self.util_status == STATS_VALID {
++            writeln!(w, "util_device_percent {}", self.device)?;
++        } else {
+             writeln!(w, "util_device_percent unsupported")?;
+         }
+         writeln!(w, "pstate_status {}", stats_quality(self.pstate_status))?;
+@@ -5421,7 +5550,7 @@ pub(crate) fn write<W: core::fmt::Write>(&self, w: &mut W) -> core::fmt::Result
+         if let Some(hz) = self.requested_frequency_hz {
+             writeln!(w, "requested_frequency_hz {}", hz)?;
+         } else {
+-            writeln!(w, "requested_frequency_hz unsupported")?;
++            writeln!(w, "requested_frequency_hz {}", missing)?;
+         }
+         if self.pstate_status == STATS_VALID
+             && (self.achieved_frequency_hz != 0 || self.pstate == 0)
+@@ -5442,7 +5571,7 @@ pub(crate) fn write<W: core::fmt::Write>(&self, w: &mut W) -> core::fmt::Result
+         if let Some(mw) = self.power_mw {
+             writeln!(w, "power_mw {}", mw)?;
+         } else {
+-            writeln!(w, "power_mw unsupported")?;
++            writeln!(w, "power_mw {}", missing)?;
+         }
+         if let Some(raw) = self.temperature_raw {
+             writeln!(w, "temperature_raw {}", raw)?;
+@@ -5452,10 +5581,10 @@ pub(crate) fn write<W: core::fmt::Write>(&self, w: &mut W) -> core::fmt::Result
+         writeln!(
+             w,
+             "utilisation_source {}",
+-            if self.util_supported {
+-                "firmware-statistics-tag-0x13"
+-            } else {
+-                "unsupported"
++            match self.source {
++                UtilSource::Statistics => "firmware-statistics-tag-0x13",
++                UtilSource::Controller => "firmware-power-controller",
++                UtilSource::Unsupported => "unsupported",
+             }
+         )?;
+         writeln!(w, "utilisation_samples {}", self.util_samples)?;
+@@ -5624,23 +5753,7 @@ pub(crate) fn classic_snapshot(
+ 
+     pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> AgxStatsSnapshot {
+         if !self.supported {
+-            return AgxStatsSnapshot {
+-                util_status: STATS_UNSUPPORTED,
+-                tiler: 0,
+-                renderer: 0,
+-                device: 0,
+-                pstate_status: STATS_UNSUPPORTED,
+-                pstate: 0,
+-                requested_frequency_hz: None,
+-                achieved_frequency_hz: 0,
+-                busy_status: STATS_UNSUPPORTED,
+-                busy_ns: 0,
+-                power_mw: None,
+-                temperature_raw: None,
+-                util_supported: false,
+-                util_samples: 0,
+-                util_host_ns: 0,
+-            };
++            return AgxStatsSnapshot::UNSUPPORTED;
+         }
+         let limit = self.max_age_ns.saturating_add(self.delivery_slack());
+         let expired = now_ns < self.window_ns || now_ns - self.window_ns >= limit;
+@@ -5686,7 +5799,7 @@ pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> Agx
+             busy_ns: self.busy_ns,
+             power_mw: None,
+             temperature_raw: None,
+-            util_supported: true,
++            source: UtilSource::Statistics,
+             util_samples,
+             util_host_ns: self.util_host_ns,
+         }
+@@ -5794,7 +5907,7 @@ pub(crate) struct Firmware {
+     clpc_poking: AtomicU32,
+     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
+     #[pin]
+-    pmp_floor_busy: SpinLockIrq<bool>,
++    pmp_floor_busy: SpinLockIrq<GpuActivity>,
+     feed: FeedDetector,
+     feed_qos: AtomicU64,
+     feed_work: AtomicU64,
+@@ -6273,6 +6386,14 @@ pub(crate) fn is_sleep_paused_or_parked(&self) -> bool {
+ 
+     #[inline(always)]
+     fn unpause_sleep(&self) {
++        // Monotonic time excludes system sleep. Discard the pre-sleep tick
++        // even when a new submission follows the return immediately.
++        if self.spec.is_tier3() {
++            let mut activity = self.pmp_floor_busy.lock();
++            if !activity.busy {
++                *activity = GpuActivity::default();
++            }
++        }
+         self.s2idle_paused.store(false, Ordering::Release);
+         self.sleep_refused.store(false, Ordering::Release);
+         self.sleep_paused.store(false, Ordering::Release);
+@@ -6560,7 +6681,7 @@ pub(crate) fn boot(
+                 clpc_set_lock <- new_mutex!(()),
+                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
+                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
+-                pmp_floor_busy <- new_spinlock_irq!(false),
++                pmp_floor_busy <- new_spinlock_irq!(GpuActivity::default()),
+                 // Avoid staging the per-ASID arrays on the stack before pinning.
+                 feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
+                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),
+@@ -7359,7 +7480,7 @@ pub(crate) fn submit_tier3_compute(
+         /* Mark the event slot and PMP memory-floor busy before publishing so a fast
+          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
+         self.note_slot_active(ev);
+-        self.note_pmp_gpu_busy();
++        self.note_pmp_gpu_busy(Some(&rt));
+         let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
+         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
+             *sticky_qi = Some(qi);
+@@ -7385,7 +7506,7 @@ pub(crate) fn submit_tier3_render(
+         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+         let _ = self.retire_tier3_slots_hardirq(&rt);
+         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
+-        self.note_pmp_gpu_busy();
++        self.note_pmp_gpu_busy(Some(&rt));
+         let res = rt.submit_render(
+             vm,
+             usc_exec_base,
+@@ -8735,12 +8856,31 @@ fn sample_sksm_telemetry(
+         (None, None, None)
+     }
+ 
++    fn tier3_stats(&self) -> (AgxStatsSnapshot, u64) {
++        let unavailable = AgxStatsSnapshot::UNSUPPORTED;
++        let rt = self.tier3.lock().clone();
++        let Some(rt) = rt else { return (unavailable, 0) };
++        let top = rt.top_pstate();
++        let max = rt.pstate_hz(top);
++        let words = {
++            let mut activity = self.pmp_floor_busy.lock();
++            if self.sleep_paused.load(Ordering::Acquire) || !self.is_healthy() || self.stopped()
++                || !rt.healthy.load(Ordering::Acquire)
++            {
++                return (unavailable, max);
++            }
++            activity.sample(crate::fence::now_ns(), rt.usage_words())
++        };
++        let out = AgxStatsSnapshot::controller(words, top, |state| rt.pstate_hz(state));
++        (out, max)
++    }
++
+     pub(crate) fn agx_stats_snapshot(&self) -> AgxStatsSnapshot {
+-        let (mhz, len) = self.copy_state_mhz();
+-        let now_ns = crate::fence::now_ns();
+         if self.spec.is_tier3() {
+-            return self.agx_stats.lock().snapshot(now_ns, 0, &[]);
++            return self.tier3_stats().0;
+         }
++        let (mhz, len) = self.copy_state_mhz();
++        let now_ns = crate::fence::now_ns();
+         if !self.sleep_paused.load(Ordering::Acquire) {
+             if !self.is_healthy() || self.stopped() {
+                 let mut st = self.agx_stats.lock();
+@@ -8778,6 +8918,10 @@ pub(crate) fn agx_stats_snapshot(&self) -> AgxStatsSnapshot {
+     }
+ 
+     pub(crate) fn engine_frequency(&self) -> Option<(Option<u64>, u64)> {
++        if self.spec.is_tier3() {
++            let (out, max) = self.tier3_stats();
++            return out.clock(max);
++        }
+         let (mhz, len) = self.copy_state_mhz();
+         if len == 0 {
+             return None;
+@@ -10906,10 +11050,13 @@ fn request_pmp_agx(&self) {
+         }
+     }
+ 
+-    pub(crate) fn note_pmp_gpu_busy(&self) {
+-        let mut busy = self.pmp_floor_busy.lock();
+-        if !*busy && self.is_healthy() {
+-            *busy = true;
++    pub(crate) fn note_pmp_gpu_busy(&self, rt: Option<&crate::v27_2_rt::Tier3Runtime>) {
++        let mut activity = self.pmp_floor_busy.lock();
++        if !activity.busy && self.is_healthy() {
++            if let Some(rt) = rt {
++                activity.begin(crate::fence::now_ns(), || rt.tick_sequence());
++            }
++            activity.busy = true;
+             #[cfg(CONFIG_APPLE_PMP_REPORT)]
+             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
+             // uses `spin_lock_irqsave` and is callable in any non-NMI context.
+@@ -10919,9 +11066,12 @@ pub(crate) fn note_pmp_gpu_busy(&self) {
+ 
+     /// Lock order: `pmp_floor_busy -> slots -> StampSlot::inner` (caller must not hold `slots`).
+     pub(crate) fn maybe_clear_pmp_gpu_busy(&self) {
+-        let mut busy = self.pmp_floor_busy.lock();
+-        if *busy && !self.any_work_in_flight() {
+-            *busy = false;
++        let mut activity = self.pmp_floor_busy.lock();
++        if activity.busy && !self.any_work_in_flight() {
++            activity.busy = false;
++            if self.spec.is_tier3() {
++                activity.idle_since = Some(crate::fence::now_ns());
++            }
+             #[cfg(CONFIG_APPLE_PMP_REPORT)]
+             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
+             // uses `spin_lock_irqsave` and is callable in any non-NMI context.
+@@ -10930,9 +11080,9 @@ pub(crate) fn maybe_clear_pmp_gpu_busy(&self) {
+     }
+ 
+     fn force_clear_pmp_gpu_busy(&self) {
+-        let mut busy = self.pmp_floor_busy.lock();
+-        if *busy {
+-            *busy = false;
++        let mut activity = self.pmp_floor_busy.lock();
++        if activity.busy {
++            *activity = GpuActivity::default();
+             #[cfg(CONFIG_APPLE_PMP_REPORT)]
+             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
+             // uses `spin_lock_irqsave` and is callable in any non-NMI context.
+diff --git a/drivers/gpu/drm/aurora/queue.rs b/drivers/gpu/drm/aurora/queue.rs
+index 41276ec38..abfc1654a 100644
+--- a/drivers/gpu/drm/aurora/queue.rs
++++ b/drivers/gpu/drm/aurora/queue.rs
+@@ -2215,7 +2215,7 @@ fn new(fw: &'a Firmware, ev: u32, slot: &'a StampSlot, stamp: u64) -> Self {
+     }
+     fn commit(mut self) {
+         self.armed = false;
+-        self.fw.note_pmp_gpu_busy();
++        self.fw.note_pmp_gpu_busy(None);
+     }
+ }
+ 
+diff --git a/drivers/gpu/drm/aurora/v27_2_abi.rs b/drivers/gpu/drm/aurora/v27_2_abi.rs
+index dc060b37c..9df44a2f3 100644
+--- a/drivers/gpu/drm/aurora/v27_2_abi.rs
++++ b/drivers/gpu/drm/aurora/v27_2_abi.rs
+@@ -1941,6 +1941,28 @@ pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+ /// Size of the 27.2 power record (InitData +0xb8), the same on G14G and G14S.
+ pub(crate) const POWER_RECORD_BYTES: usize = 0x6a0;
+ 
++/// The power controller marks the sequence odd while updating the current tick.
++/// Same host interface as drm/asahi g14_v27_2_abi::{POWER_SEQUENCE, PERF_WORDS}.
++pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
++const BUSY_PERCENT: usize = 0x6ac0;
++const CURRENT_STATE: usize = 0x38;
++const TARGET_HUNDREDTHS: usize = 0x50;
++const POWER_MW: usize = 0x218;
++
++impl Layout {
++    /// Offsets within the family's controller allocation, in sampling order.
++    pub(crate) fn usage_offsets(&self) -> Option<[usize; 4]> {
++        let mut offsets = [BUSY_PERCENT, CURRENT_STATE, TARGET_HUNDREDTHS, POWER_MW];
++        for at in &mut offsets {
++            *at = self.controller_at(*at)?;
++            if *at % 4 != 0 || at.checked_add(4)? > self.controller_bytes {
++                return None;
++            }
++        }
++        Some(offsets)
++    }
++}
++
+ #[cfg_attr(not(test), kunit_tests(aurora_v27_2_fw_queues))]
+ #[cfg_attr(test, allow(dead_code))]
+ mod tests {
+diff --git a/drivers/gpu/drm/aurora/v27_2_rt.rs b/drivers/gpu/drm/aurora/v27_2_rt.rs
+index 857d1e012..26910b1b2 100644
+--- a/drivers/gpu/drm/aurora/v27_2_rt.rs
++++ b/drivers/gpu/drm/aurora/v27_2_rt.rs
+@@ -1821,9 +1821,18 @@ struct Tier3SubmitInner {
+     comp_records_late_since: Option<Instant<Monotonic>>,
+ }
+ 
++/// Keep the two indices into the runtime's immutable allocation list and the exact
++/// clock table used to initialise the controller. No new GPU mappings.
++struct PowerRecords {
++    controller: usize,
++    power: usize,
++    states: KVec<v27_2_root::V27_2PState>,
++}
++
+ struct Tier3BootTables {
+     channels: KVec<FwObj>,
+     keepalive: KVec<FwObj>,
++    records: PowerRecords,
+     status: FwObj,
+     globals: FwObj,
+     control: FwObj,
+@@ -1918,7 +1927,8 @@ pub(crate) struct Tier3Runtime {
+     sgx_size: u64,
+     rtk: *mut bindings::apple_rtkit,
+     channels: KVec<FwObj>,
+-    _keepalive: KVec<FwObj>,
++    keepalive: KVec<FwObj>,
++    records: PowerRecords,
+     status: FwObj,
+     globals: FwObj,
+     control: FwObj,
+@@ -1990,6 +2000,36 @@ fn gpu_family_for_chip(soc: &V27_2SocParams) -> GpuFamily {
+ }
+ 
+ impl Tier3Runtime {
++    pub(crate) fn top_pstate(&self) -> u32 {
++        // V27_2DtConfig::load requires at least two rows.
++        (self.records.states.len() - 1) as u32
++    }
++
++    pub(crate) fn pstate_hz(&self, state: u32) -> u64 {
++        self.records.states.get(state as usize).map_or(0, |row| u64::from(row.freq_hz))
++    }
++
++    pub(crate) fn tick_sequence(&self) -> u32 {
++        const _: () = assert!(v27_2_abi::POWER_SEQUENCE + 4 <= V27_2_POWER_BYTES);
++        rd32_vol(self.keepalive[self.records.power].cpu, v27_2_abi::POWER_SEQUENCE)
++    }
++
++    /// The CPU mappings are WC. Order the controller reads between observations of
++    /// the shared sequence word. A racing update gives a stale sample, without
++    /// polling or waking the GPU.
++    pub(crate) fn usage_words(&self) -> Option<(u32, [u32; 4])> {
++        let offsets = self.layout.usage_offsets()?;
++        let seq = self.tick_sequence();
++        if seq & 1 != 0 {
++            return None;
++        }
++        shim::dsb_ld();
++        let ctrl = self.keepalive[self.records.controller].cpu;
++        let words = offsets.map(|at| rd32_vol(ctrl, at));
++        shim::dsb_ld();
++        (self.tick_sequence() == seq).then_some((seq, words))
++    }
++
+     fn initialized(&self) -> bool {
+         shim::dsb_ld();
+         rd32_vol(self.status.cpu, 0x14) == 1
+@@ -3052,6 +3092,7 @@ fn alloc_ka(
+         Ok(slot.write(Tier3BootTables {
+             channels,
+             keepalive,
++            records: PowerRecords { controller: ctrl_idx, power: pwr_idx, states: dt.states },
+             status,
+             globals,
+             control,
+@@ -3097,6 +3138,7 @@ pub(crate) fn boot(
+         let Tier3BootTables {
+             channels,
+             keepalive,
++            records,
+             status,
+             globals,
+             control,
+@@ -3166,7 +3208,8 @@ pub(crate) fn boot(
+                 sgx_size: sgx.size,
+                 rtk,
+                 channels,
+-                _keepalive: keepalive,
++                keepalive,
++                records,
+                 status,
+                 globals,
+                 control,
 diff --git a/drivers/hid/dockchannel-hid/dockchannel-hid.c b/drivers/hid/dockchannel-hid/dockchannel-hid.c
 index 294a2731a..ae15a632f 100644
 --- a/drivers/hid/dockchannel-hid/dockchannel-hid.c
@@ -1012,6 +1767,129 @@ index 016cae9ae..bfc9654e6 100644
  
  	if (has_battery) {
  		power->batt_desc = macsmc_battery_desc_template;
+diff --git a/drivers/soc/apple/sleep.c b/drivers/soc/apple/sleep.c
+index 4cab6c9a3..c4b4ea6a6 100644
+--- a/drivers/soc/apple/sleep.c
++++ b/drivers/soc/apple/sleep.c
+@@ -987,6 +987,8 @@ struct apple_sleep {
+ 	bool fewer_cpus;
+ 	/* soc->untested, unless the node has apple,sleep-tested: the opt-ins below apply. */
+ 	bool untested;
++	/* A gate_coprocs entry is the SEP: apple_sleep_gate_failed() refuses it unbound. */
++	bool sep_gated;
+ 	/* A GP PCIe host whose wake tables the loader didn't publish: a deep sleep is refused */
+ 	bool gp_pcie_undescribed;
+ 	struct apple_sleep_region_state *region;
+@@ -1644,7 +1646,9 @@ static bool sleep_enclave_missing_for(const struct apple_sleep_soc *soc, bool bo
+ 
+ static bool sleep_enclave_missing(const struct apple_sleep *s)
+ {
+-	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound));
++	/* A SEP gate would refuse it at .enter, after every device has suspended. */
++	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound)) ||
++	       (s->sep_gated && !READ_ONCE(enclave_bound));
+ }
+ 
+ void apple_sleep_enclave_bound(bool bound)
+@@ -1653,6 +1657,12 @@ void apple_sleep_enclave_bound(bool bound)
+ }
+ EXPORT_SYMBOL_GPL(apple_sleep_enclave_bound);
+ 
++bool apple_sleep_enclave_is_bound(void)
++{
++	return READ_ONCE(enclave_bound);
++}
++EXPORT_SYMBOL_GPL(apple_sleep_enclave_is_bound);
++
+ /*
+  * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
+  * struct apple_sleep so that driver may probe before this one.
+@@ -4740,6 +4750,22 @@ static struct device_node *sleep_gate_node(const struct apple_sleep_gate_coproc
+ 	return NULL;
+ }
+ 
++/* Whether the SoC's gate list names the SEP node, as apple_sleep_gate_prepare() finds it. */
++static bool apple_sleep_gates_sep(const struct apple_sleep_soc *soc)
++{
++	unsigned int i;
++
++	for (i = 0; i < soc->ngate_coprocs; i++) {
++		struct device_node *np = sleep_gate_node(&soc->gate_coprocs[i]);
++		bool sep = np && of_node_name_eq(np, "sep");
++
++		of_node_put(np);
++		if (sep)
++			return true;
++	}
++	return false;
++}
++
+ static void apple_sleep_gate_prepare(struct apple_sleep *s)
+ {
+ 	const struct apple_sleep_gate_coproc *coprocs = s->soc->gate_coprocs;
+@@ -11198,6 +11224,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
+ 	 */
+ 	s->untested = s->soc->untested &&
+ 		      !of_property_read_bool(dev->of_node, "apple,sleep-tested");
++	s->sep_gated = apple_sleep_gates_sep(s->soc);
+ 	s->smc_late_notice = sleep_smc_late_notice_described();
+ 	if (s->soc->spmi_gen4) {
+ 		s->spmi_status = SPMI4_STATUS;
+diff --git a/drivers/soc/apple/t6041-sleep.c b/drivers/soc/apple/t6041-sleep.c
+index 27e4f0970..8cdc1f5df 100644
+--- a/drivers/soc/apple/t6041-sleep.c
++++ b/drivers/soc/apple/t6041-sleep.c
+@@ -1813,7 +1813,11 @@ static int t6041_sleep_begin(suspend_state_t state)
+ 	return 0;
+ }
+ 
+-/* Asked before anything is frozen: a deep sleep a driver would refuse goes to s2idle. */
++/*
++ * Asked before anything is frozen: .enter refuses a sleep the enclave has no request
++ * for, after every device has suspended, and a deep sleep a driver would refuse goes
++ * to s2idle instead.
++ */
+ static bool t6041_sleep_deep_vetoed(void)
+ {
+ 	if (apple_sleep_panel_not_handed_over()) {
+@@ -1821,6 +1825,12 @@ static bool t6041_sleep_deep_vetoed(void)
+ 		return true;
+ 	}
+ 
++	if (!apple_sleep_enclave_is_bound()) {
++		if (t6041_sleep)
++			dev_info(t6041_sleep->dev,
++				 "deep sleep vetoed: apple_sep PM is not registered\n");
++		return true;
++	}
+ 	return apple_sleep_driver_vetoes_deep(t6041_sleep->dev);
+ }
+ 
+diff --git a/include/linux/soc/apple/sleep.h b/include/linux/soc/apple/sleep.h
+index 16fe61051..8eea70109 100644
+--- a/include/linux/soc/apple/sleep.h
++++ b/include/linux/soc/apple/sleep.h
+@@ -205,6 +205,8 @@ void apple_sleep_reset_wake_state(void);
+ int apple_sleep_coprocs_check_all(void);
+ int apple_sleep_enclave_stop_all(void);
+ bool apple_sleep_enclave_registered(void);
++/* apple_sep's PM is registered now, before any sleep asks it: for a pre-freeze veto. */
++bool apple_sleep_enclave_is_bound(void);
+ int apple_sleep_coprocs_stop_all(void);
+ bool apple_sleep_coprocs_ans_stopped(void);
+ 
+@@ -664,6 +666,11 @@ static inline bool apple_sleep_enclave_registered(void)
+ 	return false;
+ }
+ 
++static inline bool apple_sleep_enclave_is_bound(void)
++{
++	return false;
++}
++
+ static inline void apple_sleep_enclave_bound(bool bound)
+ {
+ }
 diff --git a/kernel/cgroup/cgroup-v1.c b/kernel/cgroup/cgroup-v1.c
 index 7f55a7bc8..8442e2d75 100644
 --- a/kernel/cgroup/cgroup-v1.c
@@ -1068,3 +1946,49 @@ index 58b2e5449..ccb2f8066 100755
  static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
  static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
  static void cancel_work_sync(struct work_struct *p) { (void)p; }
+diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py b/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py
+index 1ecf3e5bd..60838976d 100644
+--- a/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py
++++ b/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py
+@@ -302,7 +302,7 @@ static void repeated_announcements(void)
+     for(unsigned int variant=0;variant<2;variant++) {
+         const char *provider=variant?native_class:class;
+         assert(!prepare(0,0,name,provider));assert(!prepare(65536,65536,name,provider));
+-        assert(!prepare(13,-1,name,provider));if(!variant)assert(!prepare(13,0,name,provider));
++        assert(!prepare(13,-1,name,provider));
+         assert(!prepare(13,1,name,provider));assert(!prepare(13,13,NULL,provider));
+         assert(!prepare(13,13,"dcpdp-service-epic",provider));
+         announce(13,"wrong-compartment",provider,13);assert(opens==before && !d.dcpavserv.service);
+@@ -333,7 +333,9 @@ static void repeated_announcements(void)
+     }
+     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
+     struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
+-    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,0,name,"AppleDCPDP2HDMI"));assert(!prepare(5,1,name,native_class));
++    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,native_class));
++    usbc=prepare(5,0,name,"AppleDCPDP2HDMI"); /* M5 Pro USB-C to HDMI: unit 0 */
++    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,"AppleDCPDP2HDMI"));
+     /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
+     assert(!prepare(1,0,name,"DCPDP2XService"));
+     d.dptx_tunnel=true;
+@@ -839,7 +841,7 @@ int main(void)
+     struct apple_epic_service s={.ep=&av,.users=1,.enabled=true,.channel=1};
+     const char *name="dcpav-service-epic", *class="AppleDCPDP2HDMI";
+     assert(!dcpavserv_prepare(&s,name,class,1));
+-    assert(dcpavserv_prepare(&s,name,class,0)==-ENODEV);
++    assert(!dcpavserv_prepare(&s,name,class,0)); /* M5 Pro USB-C to HDMI */
+     assert(dcpavserv_prepare(&s,name,class,3)==-ENODEV);
+     assert(dcpavserv_prepare(&s,name,class,-1)==-ENODEV);
+     assert(dcpavserv_prepare(&s,"dcpdp-service-epic",class,1)==-ENODEV);
+diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/lifecycle.py b/tools/testing/selftests/drivers/gpu/apple-dcp/lifecycle.py
+index b937e4594..a137d96be 100644
+--- a/tools/testing/selftests/drivers/gpu/apple-dcp/lifecycle.py
++++ b/tools/testing/selftests/drivers/gpu/apple-dcp/lifecycle.py
+@@ -1932,7 +1932,7 @@ struct apple_dcp_hw_data {
+     int iomfb_method_profile,firmware_compat,v27_variant;
+     const struct resource *firmware_clock;
+     u32 firmware_display_windows,firmware_scratch,firmware_request;
+-    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,single_full_frame,surface_element_geometry;
++    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,rgb_scanout_only,single_full_frame,surface_element_geometry;
+ };
+ struct apple_dcp {
+     struct device *dev; struct apple_dcp_hw_data hw;

@@ -3657,7 +3657,7 @@ index 0000000..8c8562d
 +#endif
 diff --git a/macOS/Sources/InquilineNative/ReportView.swift b/macOS/Sources/InquilineNative/ReportView.swift
 new file mode 100644
-index 0000000..2233a02
+index 0000000..a08fa3d
 --- /dev/null
 +++ b/macOS/Sources/InquilineNative/ReportView.swift
 @@ -0,0 +1,185 @@
@@ -3782,7 +3782,7 @@ index 0000000..2233a02
 +          .overlay(RoundedRectangle(cornerRadius: 5).stroke(.separator))
 +          .disabled(report.phase == .collecting)
 +        small(
-+          "The report has the messages of Android and the installer, and this Mac's model and disk layout. Email addresses, network and account names, addresses, places and serial numbers are taken out. You can read it before you send it."
++          "The report has the messages of Android and the installer, how busy the graphics were, and this Mac's model and disk layout. Email addresses, network and account names, addresses, places and serial numbers are taken out. You can read it before you send it."
 +            + (androidHere ? " macOS asks for your password to read Android's messages." : ""))
 +      case .ready(let bytes), .sending(let bytes):
 +        Text("The report is ready (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))).")

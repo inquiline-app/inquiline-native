@@ -201,7 +201,7 @@ public final class MainActivity extends Activity {
                 note.setPadding(dp(8), dp(6), dp(8), dp(6));
                 note.setEnabled(!working);
                 all.addView(gap(note));
-                all.addView(gap(label("The report has the messages of Android and this Mac's model. Email addresses, network and account names, "
+                all.addView(gap(label("The report has the messages of Android, how busy the graphics were, and this Mac's model. Email addresses, network and account names, "
                         + "addresses, places and serial numbers are taken out. You can read it before you send it.", 12, second)));
                 Button go = button("Continue", true, v -> r.collect(getApplicationContext()));
                 go.setEnabled(!working && !r.note.isBlank());

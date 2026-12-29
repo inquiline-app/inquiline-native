@@ -7,10 +7,14 @@
 //   "INQSEG01", u64 number, u64 start of this run (Unix ms), u32 compressed length, u32 CRC-32 of the compressed bytes
 // What was written stays valid while a segment grows, so a crash costs at most the last second.
 //
-//   inq-recorder PARTITION [logd socket] [kernel messages]
+// While there are messages, each second's also get one line of what the graphics are doing: load, speed and power, from
+// the graphics driver's own file. A quiet screen has no messages, so nothing is read then and nothing wakes the Mac.
+//
+//   inq-recorder PARTITION [logd socket] [kernel messages] [graphics file]
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -104,6 +108,32 @@ static void kernel(char *b, ssize_t r) {               // "priority,number,micro
   line(ms(CLOCK_REALTIME) - ms(CLOCK_MONOTONIC) + (int64_t)(us / 1000), mid, t, strlen(t));
 }
 
+static int graphics_file(const char *pattern) {
+  glob_t g; int f = -1;
+  if (!glob(pattern, 0, NULL, &g) && g.gl_pathc) f = open(g.gl_pathv[0], O_RDONLY | O_CLOEXEC);
+  globfree(&g); return f;
+}
+
+static long long number(const char *b, const char *name) {      // "name 123" on a line of its own; -1: no number there
+  size_t n = strlen(name); char *e;
+  for (const char *p = b; p; p = strchr(p, '\n'), p = p ? p + 1 : p)
+    if (!strncmp(p, name, n) && p[n] == ' ') { long long v = strtoll(p + n + 1, &e, 10); return e == p + n + 1 ? -1 : v; }
+  return -1;
+}
+
+static void graphics(int f) {
+  char b[2048], o[160]; ssize_t r = pread(f, b, sizeof b - 1, 0);
+  if (r <= 0) return;
+  b[r] = 0; long long load = number(b, "util_device_percent"), hz = number(b, "achieved_frequency_hz"),
+    want = number(b, "requested_frequency_hz"), mw = number(b, "power_mw");
+  if (load <= 0) return;                               // they do nothing, or this Mac has no numbers: nothing to say
+  int n = snprintf(o, sizeof o, "gpu: load %lld%%", load);
+  if (hz >= 0) n += snprintf(o + n, sizeof o - n, ", %lld MHz", hz / 1000000);
+  if (want >= 0) n += snprintf(o + n, sizeof o - n, ", wanted %lld MHz", want / 1000000);
+  if (mw >= 0) n += snprintf(o + n, sizeof o - n, ", %lld mW", mw);
+  line(ms(CLOCK_REALTIME), "K 6: ", o, n);
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
   const char *sock = argc > 2 ? argv[2] : "/dev/socket/logdr", *kmsg = argc > 3 ? argv[3] : "/dev/kmsg";
@@ -121,10 +151,11 @@ int main(int argc, char **argv) {
   static uint8_t b[16384]; struct entry last = {0};
   struct pollfd p[2] = { { logd(sock, &last), POLLIN, 0 }, { open(kmsg, O_RDONLY | O_NONBLOCK | O_CLOEXEC), POLLIN, 0 } };
   if (p[0].fd < 0) { fprintf(stderr, "no logd: %s\n", strerror(errno)); return 1; }
+  int gpu = graphics_file(argc > 4 ? argv[4] : "/sys/devices/platform/soc*/*.gpu/agx_stats");
   for (int64_t due = 0;;) {
     int64_t now = ms(CLOCK_BOOTTIME);
     if (pending && !due) due = now + EVERY;
-    if (pending && now >= due) { commit(0); due = 0; continue; }
+    if (pending && now >= due) { if (gpu >= 0) graphics(gpu); commit(0); due = 0; continue; }
     if (!pending) due = 0;
     if (poll(p, 2, pending ? (int)(due - now) : -1) < 0 && errno != EINTR) return 1;
     if (p[1].revents) {
