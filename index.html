@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Inquiline Native</title>
+<meta name="description" content="Run Googlebook OS natively on Apple Silicon Macs. Google’s own desktop Android 17, installed next to macOS, with no virtual machine. Free and open source.">
+<meta name="theme-color" content="#060608">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Inquiline Native">
+<meta property="og:description" content="Run Googlebook OS natively on Apple Silicon Macs. No virtual machine. Free and open source.">
+<meta property="og:image" content="https://inquiline-app.github.io/inquiline-native/img/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="preload" href="font/MonaSans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <a class="brand" href="#main"><img src="img/icon.svg" width="34" height="34" alt="">Inquiline Native</a>
+  <nav aria-label="Page">
+    <a href="#works">What works</a>
+    <a href="#macs">Macs</a>
+    <a href="#install">Install</a>
+    <a href="#privacy">Privacy</a>
+    <a href="https://github.com/inquiline-app/inquiline-native">GitHub</a>
+  </nav>
+  <a class="btn small" href="https://github.com/inquiline-app/inquiline-native/releases/latest">Download</a>
+</header>
+
+<main id="main">
+
+<section class="hero">
+  <svg class="beams" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <defs>
+      <linearGradient id="m1" x1="0" x2="0" y1="0" y2="1">
+        <stop offset="0" stop-color="#05050a"/><stop offset=".5" stop-color="#1b1926"/>
+        <stop offset=".88" stop-color="#4d4659"/><stop offset=".95" stop-color="#d8cbca"/>
+        <stop offset=".97" stop-color="#6d6478"/><stop offset="1" stop-color="#07070b"/>
+      </linearGradient>
+      <linearGradient id="fade" x1="0" x2="1" y1="0" y2="0">
+        <stop offset=".1" stop-color="#000"/><stop offset=".55" stop-color="#777"/><stop offset="1" stop-color="#fff"/>
+      </linearGradient>
+      <mask id="mk" maskUnits="userSpaceOnUse" x="0" y="-1400" width="3400" height="2800"><rect x="0" y="-1400" width="3400" height="2800" fill="url(#fade)"/></mask>
+    </defs>
+    <g transform="translate(-520 1240)" fill="url(#m1)">
+      <g id="fan"></g>
+    </g>
+  </svg>
+
+  <div class="hero-text">
+    <h1>Run Googlebook OS natively on your Mac</h1>
+    <p class="lead">Google’s own desktop Android 17, installed next to macOS on Apple Silicon. No virtual machine in between.</p>
+    <p class="actions">
+      <a class="btn" href="https://github.com/inquiline-app/inquiline-native/releases/latest">Download for Mac</a>
+      <a class="btn line" href="#install">How to install</a>
+    </p>
+    <p class="fine">Free and open source. Needs macOS 15 or later. Not affiliated with Google.</p>
+  </div>
+
+  <div class="laptop">
+    <img src="img/laptop.webp" srcset="img/laptop-s.webp 1100w, img/laptop.webp 2050w" sizes="(max-width:700px) 130vw, min(1240px, 90vw)" width="2050" height="1270" fetchpriority="high"
+      alt="The Android 17 desktop on a MacBook Air, with a calendar widget, app folders and the taskbar">
+  </div>
+</section>
+
+<section class="band start" id="start">
+  <div class="head">
+    <h2>One Mac, two systems</h2>
+    <p>Hold the power button and choose which one starts. macOS stays the default, with your files and apps where they were. Try it here.</p>
+  </div>
+
+  <div class="screen" id="screen" data-on="pick">
+    <div class="pane pick">
+      <button class="disk" type="button" data-go="mac">
+        <svg viewBox="0 0 62 75" aria-hidden="true"><rect width="62" height="75" rx="9" fill="#cbccd5"/><path d="M0 55h62v11a9 9 0 0 1-9 9H9a9 9 0 0 1-9-9z" fill="#9c9eab"/><circle cx="50" cy="65" r="3" fill="#fff"/></svg>
+        Macintosh HD
+      </button>
+      <button class="disk main" type="button" data-go="android">
+        <svg viewBox="0 0 62 75" aria-hidden="true"><rect width="62" height="75" rx="9" fill="#cbccd5"/><path d="M0 55h62v11a9 9 0 0 1-9 9H9a9 9 0 0 1-9-9z" fill="#9c9eab"/><circle cx="50" cy="65" r="3" fill="#fff"/></svg>
+        Inquiline Native
+      </button>
+    </div>
+    <div class="pane boot" aria-hidden="true"><i><b></b></i></div>
+    <div class="pane mac">
+      <div class="win">
+        <img src="img/window.webp" width="1080" height="640" loading="lazy" alt="The Inquiline Native app on macOS, showing Android 17 with a Restart to Android button">
+        <button type="button" data-go="android" aria-label="Restart to Android"></button>
+      </div>
+    </div>
+    <div class="pane android">
+      <img src="img/android.webp" width="1760" height="1139" loading="lazy" alt="The Android 17 desktop with its taskbar">
+    </div>
+  </div>
+  <div class="under">
+    <p id="say" aria-live="polite">Choose a disk to start from.</p>
+    <button class="btn line" type="button" id="back" data-go="pick" hidden>Back to startup</button>
+  </div>
+</section>
+
+<section class="band share" id="share">
+  <div class="head">
+    <h2>You decide how much room it gets</h2>
+    <p>Move the dot. The app makes the space, installs Android there and leaves your files alone. When you remove Android, the space goes back to macOS.</p>
+  </div>
+
+  <div class="meter" id="meter">
+    <div class="nums">
+      <p><output id="macGB" for="split">857</output> GB<span>macOS</span></p>
+      <p><output id="andGB" for="split">137</output> GB<span>Android</span></p>
+    </div>
+    <div class="rail">
+      <span class="bar mac"></span>
+      <span class="bar and"></span>
+      <input type="range" id="split" min="0" max="1000" value="862" aria-label="Space for macOS and Android">
+    </div>
+    <div class="sizes" role="group" aria-label="Size of the Mac’s disk">
+      <button type="button" data-size="245">256 GB Mac</button>
+      <button type="button" data-size="494">512 GB Mac</button>
+      <button type="button" data-size="994" aria-pressed="true">1 TB Mac</button>
+    </div>
+  </div>
+  <p class="fine">Android gets at least 32 GB. The app shows how much your own Mac can spare. The size is chosen once, and changing it later means installing again.</p>
+</section>
+
+<section class="band hood" id="inside">
+  <div class="head">
+    <h2>Google’s system, left as it is</h2>
+    <p>This is not a custom ROM. Your Mac downloads the official image from Google and checks it. Only the hardware drivers and the way it starts are ours.</p>
+  </div>
+  <ol class="stack">
+    <li><svg viewBox="0 0 520 190" aria-hidden="true"><use href="#slab" style="--a:#f6eeec;--b:#b7a8ab;--c:#83788a"/></svg>
+      <div><h3>Android 17</h3><p>Google’s official desktop image. It is made for laptops, with windows you can move and resize.</p></div></li>
+    <li><svg viewBox="0 0 520 190" aria-hidden="true"><use href="#slab" style="--a:#9f97b4;--b:#6f6787;--c:#4d4763"/></svg>
+      <div><h3>Our Mac drivers</h3><p>Sound, Bluetooth, camera, sensors, charging and graphics, updated from the app.</p></div></li>
+    <li><svg viewBox="0 0 520 190" aria-hidden="true"><use href="#slab" style="--a:#565072;--b:#3b3653;--c:#28243a"/></svg>
+      <div><h3>Aurora Silicon</h3><p>The open source kernel, startup loader and graphics driver for Apple Silicon that we build on.</p></div></li>
+    <li><svg viewBox="0 0 520 190" aria-hidden="true"><use href="#slab" style="--a:#2b2937;--b:#1d1b26;--c:#121118"/></svg>
+      <div><h3>Your Mac</h3><p>Android runs on its processor, graphics and disk directly.</p></div></li>
+  </ol>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="slab" viewBox="0 0 520 190">
+      <path d="M10 88v20l250 78v-20z" fill="var(--b)"/><path d="M510 88v20l-250 78v-20z" fill="var(--c)"/>
+      <path d="M260 10 510 88 260 166 10 88z" fill="var(--a)"/><path d="M10 88 260 166 510 88" fill="none" stroke="#fff" stroke-opacity=".45"/>
+    </symbol>
+  </svg>
+</section>
+
+<section class="band works" id="works">
+  <div class="head">
+    <h2>The Mac’s own hardware, put to work</h2>
+  </div>
+  <dl>
+    <div><dt>Graphics</dt><dd>Drawn by the Mac’s GPU, with Vulkan and OpenGL ES.</dd></div>
+    <div><dt>Video</dt><dd>H.264, HEVC and VP9 on the Mac’s video hardware.</dd></div>
+    <div><dt>Display</dt><dd>Brightness, automatic brightness and the notch area.</dd></div>
+    <div><dt>Sound</dt><dd>Speakers, headphone jack and microphone.</dd></div>
+    <div><dt>Wireless</dt><dd>Wi-Fi and Bluetooth, with better codecs where your headphones have them.</dd></div>
+    <div><dt>Keyboard and trackpad</dt><dd>Both work, and so does the keyboard’s backlight.</dd></div>
+    <div><dt>Camera</dt><dd>The built-in camera works in Android’s apps.</dd></div>
+    <div><dt>Battery</dt><dd>Level and charge limit on MacBooks.</dd></div>
+    <div><dt>External display</dt><dd>One at a time, with sound.</dd></div>
+    <div><dt>Screen recording</dt><dd>Uses the Mac’s own encoder.</dd></div>
+    <div><dt>Wired network</dt><dd>Works.</dd></div>
+    <div class="no"><dt>Touch ID</dt><dd>Can’t work. Apple keeps it for macOS.</dd></div>
+  </dl>
+</section>
+
+<section class="band macs" id="macs">
+  <div class="head">
+    <h2>Already running on these Macs</h2>
+    <p>Confirmed by the people who use them.</p>
+  </div>
+  <ul class="list">
+    <li><b>MacBook Air 13″</b><i>M1</i><span><a href="https://github.com/Nathan1887">@Nathan1887</a></span></li>
+    <li><b>MacBook Pro 13″</b><i>M1</i><span><a href="https://github.com/xit3a">@xit3a</a> The trackpad can freeze.</span></li>
+    <li><b>MacBook Air 15″</b><i>M2</i><span><a href="https://github.com/mehmedian">@mehmedian</a></span></li>
+    <li><b>MacBook Air 13″</b><i>M3</i><span><a href="https://github.com/GeantW0rld">@GeantW0rld</a></span></li>
+    <li><b>Mac mini</b><i>M4</i><span><a href="https://github.com/mehmedian">@mehmedian</a></span></li>
+    <li><b>MacBook Neo</b><i>A18 Pro</i><span><a href="https://github.com/renbexren">@renbexren</a> 5 GHz Wi-Fi may not connect, and an external display may stay dark.</span></li>
+  </ul>
+  <div class="notes">
+    <div><h3>Other Macs with M1 to M6</h3><p>Every installation step passes in our simulation, but nobody has told us about running it on one. If you do, <a href="https://github.com/inquiline-app/inquiline-native/issues/new">tell us</a>.</p></div>
+    <div><h3>Can’t be installed yet</h3><p>MacBook Pro 14″ (M6) and iMac (M6).</p></div>
+    <div><h3>Silent speakers for now</h3><p>iMac (M1, M3, M4), Mac mini (M4 Pro, M5 Pro) and Mac Pro (M2 Ultra). Headphones and connected screens work.</p></div>
+  </div>
+</section>
+
+<section class="band light" id="install">
+  <div class="head">
+    <h2>Installed from one Mac app</h2>
+    <p>The app makes room, installs Android, updates its drivers, restarts into it and removes it again. About 8 GB is downloaded.</p>
+  </div>
+  <ol class="steps">
+    <li class="s1"><h3>Open the app and choose Install</h3><p>It checks your Mac first. Nothing on the disk changes yet.</p>
+      <img src="img/1-install.webp" width="1200" height="610" loading="lazy" alt="The app window says Android is not installed, with an Install button"></li>
+    <li class="s2"><h3>Share the disk</h3><p>Choose the size, enter your Mac password and keep the Mac plugged in while it works.</p>
+      <img src="img/2-share-disk.webp" width="1200" height="1468" loading="lazy" alt="A slider shares the disk between macOS and Android, above the list of steps"></li>
+    <li class="s3"><h3>Shut down, then hold the power button</h3><p>Choose Inquiline Native. Apple asks the Mac’s owner to allow a new system there, once.</p>
+      <img src="img/6-startup-options.webp" width="1200" height="640" loading="lazy" alt="Drawing of the startup screen with Inquiline Native chosen"></li>
+    <li class="s4"><h3>Restart into Android</h3><p>Its first setup opens and you are in.</p>
+      <img src="img/9-ready.webp" width="1200" height="664" loading="lazy" alt="The window says Android is ready, with a Restart button"></li>
+    <li class="care"><h3>Before you install</h3>
+      <ul>
+        <li><b>Back up your Mac.</b> Installing makes macOS’s part of the disk smaller. Your files stay, but have a backup before you change a disk.</li>
+        <li><b>Some apps may refuse to run.</b> This is not a certified Google device, so banking and streaming apps may say no.</li>
+        <li><b>The screen lock is weaker than your Mac’s.</b> Android’s data is encrypted, but no security chip backs the lock. Don’t rely on it for sensitive accounts.</li>
+        <li><b>Remove it only from the app.</b> Never use Disk Utility or Terminal for it. Erasing the wrong part deletes macOS and your files.</li>
+      </ul></li>
+  </ol>
+  <p class="actions">
+    <a class="btn dark" href="https://github.com/inquiline-app/inquiline-native/releases/latest">Download for Mac</a>
+    <a class="btn line" href="https://github.com/inquiline-app/inquiline-native#install">Read all ten steps</a>
+  </p>
+  <div class="scroll"><p class="brew">Or with Homebrew <code>brew install --cask inquiline-app/tap/inquiline-native</code></p></div>
+</section>
+
+<section class="band privacy" id="privacy">
+  <div class="head">
+    <h2>It sends nothing about you on its own</h2>
+  </div>
+  <div class="cols">
+    <div><h3>The app</h3><p>There is no account. The app connects to Google and Apple for the downloads, and to GitHub once a day to look for a new version. What Android itself sends to Google is up to Google and your settings in Android.</p></div>
+    <div><h3>Problem reports</h3><p>A report is made only when you ask and sent only when you press Send. It has the messages of Android, its drivers and the installer, how busy the graphics were, and your Mac’s model and disk layout. You can read it first.</p></div>
+    <div><h3>What is taken out</h3><p>Email addresses, names of networks and accounts, network addresses, places and serial numbers. The report goes to our server at Cloudflare, only the developer can read it, and it is deleted after 30 days.</p></div>
+    <div><h3>On your Mac</h3><p>Until you send a report, these messages stay in a small unused part of Android’s space, where new ones replace the oldest. They aren’t encrypted there.</p></div>
+    <div><h3>Google’s and Apple’s files</h3><p>None of them is in our app. Your Mac downloads them from Google and Apple. Apple’s security settings for macOS don’t change. The lower setting is for Android’s startup volume only.</p></div>
+    <div><h3>This page</h3><p>No cookies, no trackers and nothing loaded from other companies. GitHub hosts it and may keep its usual server records.</p></div>
+  </div>
+</section>
+
+<section class="end">
+  <div class="mark" aria-hidden="true"><span class="bar mac"></span><span class="dot"></span><span class="bar and"></span></div>
+  <h2>Give your Mac a second system</h2>
+  <p class="actions">
+    <a class="btn" href="https://github.com/inquiline-app/inquiline-native/releases/latest">Download for Mac</a>
+    <a class="btn line" href="https://github.com/inquiline-app/inquiline-native">See the source</a>
+  </p>
+</section>
+
+</main>
+
+<footer class="band">
+  <div class="foot">
+    <p><b>Inquiline Native</b><br>Free, and made in spare time. If it’s useful to you, you can <a href="https://github.com/sponsors/mehmedian">sponsor its development</a>.</p>
+    <p>Built on the work of <a href="https://github.com/aurora-silicon">Aurora Silicon</a> and <a href="https://asahilinux.org">Asahi Linux</a>. <a href="https://github.com/skylartaylor/gbos-vm">gbos-vm</a> first ran this Android on a Mac in a virtual machine. None of them is affiliated with this project.</p>
+    <p><a href="https://github.com/inquiline-app/inquiline-native/issues">Get help</a><br><a href="https://github.com/inquiline-app/inquiline-native/releases">All versions</a><br><a href="https://github.com/inquiline-app/inquiline-native/blob/main/LICENSE">Apache 2.0 license</a><br><a href="https://github.com/inquiline-app/inquiline">Inquiline, Android apps in Mac windows</a></p>
+  </div>
+  <p class="fine">There is no warranty. Android and Googlebook are trademarks of Google LLC. Mac, MacBook, macOS and Touch ID are trademarks of Apple Inc. Inquiline Native isn’t affiliated with or endorsed by Google or Apple.</p>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>
