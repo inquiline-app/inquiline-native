@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
-<p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="https://inquiline-app.github.io/inquiline-native/">Website</a> · <a href="#works-on">Works on</a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
+<p align="center"><a href="https://github.com/inquiline-app/inquiline-native/releases/latest"><b>Download</b></a> · <a href="https://inquiline-app.github.io/inquiline-native/">Website</a> · <a href="https://www.reddit.com/r/Inquiline/">Reddit</a> · <a href="#works-on">Works on</a> · <a href="#before-you-install">Before you install</a> · <a href="#install">How to install</a> · <a href="#what-works">What works</a> · <a href="https://github.com/sponsors/mehmedian">Sponsor</a></p>
 
 <p align="center"><img src="docs/images/android-on-mac.png" width="820" alt="Android 17's desktop running on a MacBook Air: wallpaper, a calendar widget, app folders and the taskbar"></p>
 

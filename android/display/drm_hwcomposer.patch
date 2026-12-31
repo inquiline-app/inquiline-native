@@ -90,8 +90,127 @@ index 908b83e..ec0b31e 100644
          frontend_interface_->NotifyDisplayLinkStatus(attached_it->second);
        }
  
+diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
+index 6ad48f4..9c0466c 100644
+--- a/drm/VSyncWorker.cpp
++++ b/drm/VSyncWorker.cpp
+@@ -107,7 +107,8 @@ void VSyncWorker::SetVsyncPeriodNs(uint32_t vsync_period_ns) {
+   const std::lock_guard<std::mutex> lock(mutex_);
+   vsync_period_ns_ = vsync_period_ns;
+   last_timestamp_ = std::nullopt;
+-  last_present_fence_.reset();
++  last_present_time_ = std::nullopt;
++  present_fences_.clear();
+ }
+ 
+ void VSyncWorker::SetVsyncTimestampTracking(bool enabled) {
+@@ -129,23 +130,35 @@ uint32_t VSyncWorker::GetLastVsyncTimestamp() {
+ }
+ 
+ void VSyncWorker::UpdateLastVsyncTimeWithPresentTime() {
+-  if (enabled_) {
+-    last_present_fence_.reset();
++  if (enabled_ && !synthetic_) {
++    present_fences_.clear();
+     return;
+   }
+ 
+   ATRACE_CALL();
+-  std::optional<int64_t> fence_time = GetPresentTime(last_present_fence_);
+-  last_present_fence_.reset();
+-
+-  if (last_timestamp_.value_or(0) < fence_time.value_or(0)) {
+-    last_timestamp_ = fence_time;
++  // The newest frame is often not on screen yet: keep its fence for later.
++  for (size_t i = present_fences_.size(); i > 0; --i) {
++    const std::optional<int64_t> fence_time = GetPresentTime(
++        present_fences_[i - 1]);
++    if (!fence_time) {
++      continue;
++    }
++    present_fences_.erase(present_fences_.begin(),
++                          present_fences_.begin() + ptrdiff_t(i));
++    last_present_time_ = std::max(last_present_time_.value_or(0), *fence_time);
++    if (last_timestamp_.value_or(0) < *fence_time) {
++      last_timestamp_ = fence_time;
++    }
++    break;
+   }
+ }
+ 
+ void VSyncWorker::AddLastPresentFence(SharedFd &fence) {
+   const std::lock_guard<std::mutex> lock(mutex_);
+-  last_present_fence_ = fence;
++  present_fences_.push_back(fence);
++  if (present_fences_.size() > kMaxPresentFences) {
++    present_fences_.pop_front();
++  }
+ }
+ 
+ int64_t VSyncWorker::GetNextVsyncTimestamp(int64_t time) {
+@@ -192,11 +205,17 @@ bool VSyncWorker::ShouldEnable() const {
+ int64_t VSyncWorker::GetPhasedVSync(int64_t frame_ns, int64_t current) {
+   UpdateLastVsyncTimeWithPresentTime();
+ 
+-  if (!last_timestamp_.has_value())
++  // A counted vsync carries on in the phase it was counted with, and drifts
++  // away from the display's own clock. The last frame shown has the right one.
++  const auto &reference = synthetic_ && last_present_time_ ? last_present_time_
++                                                           : last_timestamp_;
++  if (!reference.has_value())
+     return current + frame_ns;
+ 
+-  return (frame_ns * ((current - *last_timestamp_) / frame_ns + 1)) +
+-         *last_timestamp_;
++  int64_t periods = (current - *reference) / frame_ns;
++  if (current < *reference && (current - *reference) % frame_ns != 0)
++    --periods;
++  return frame_ns * (periods + 1) + *reference;
+ }
+ 
+ static const int64_t kOneSecondNs = 1LL * 1000 * 1000 * 1000;
+@@ -205,7 +224,12 @@ int VSyncWorker::SyntheticWaitVBlank(int64_t *timestamp) {
+   int64_t phased_timestamp = 0;
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
++    synthetic_ = true;
+     int64_t time_now = ResourceManager::GetTimeMonotonicNs();
++    // A phase moved a little earlier must not give the same vsync twice.
++    if (last_timestamp_) {
++      time_now = std::max(time_now, *last_timestamp_ + vsync_period_ns_ / 2);
++    }
+     phased_timestamp = GetPhasedVSync(vsync_period_ns_, time_now);
+   }
+ 
+diff --git a/drm/VSyncWorker.h b/drm/VSyncWorker.h
+index 8de1bce..e869e82 100644
+--- a/drm/VSyncWorker.h
++++ b/drm/VSyncWorker.h
+@@ -17,6 +17,7 @@
+ #pragma once
+ 
+ #include <condition_variable>
++#include <deque>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -90,7 +91,13 @@ class VSyncWorker {
+   bool last_timestamp_is_fresh_ GUARDED_BY(mutex_) = false;
+   std::optional<VsyncTimestampCallback> callback_ GUARDED_BY(mutex_);
+ 
+-  SharedFd last_present_fence_ GUARDED_BY(mutex_);
++  // Fences of the last frames, oldest first, until their present time is read.
++  static constexpr size_t kMaxPresentFences = 4;
++  std::deque<SharedFd> present_fences_ GUARDED_BY(mutex_);
++
++  // The driver has no vblank wait: vsync is counted from the last frame shown.
++  bool synthetic_ GUARDED_BY(mutex_) = false;
++  std::optional<int64_t> last_present_time_ GUARDED_BY(mutex_);
+ 
+   std::condition_variable cv_;
+   std::thread vswt_;
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 66f7c76..e2a0469 100644
+index 66f7c76..32f404e 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -492,6 +492,8 @@ auto HwcDisplay::PresentStagedComposition(
@@ -125,7 +244,39 @@ index 66f7c76..e2a0469 100644
    }
  
    HwcLayer::LayerProperties lp;
-@@ -1894,20 +1883,63 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
+@@ -1185,18 +1174,20 @@ auto HwcDisplay::IsHdcpPropertyPresent() -> bool {
+ }
+ 
+ auto HwcDisplay::StartHdcp() -> bool {
++  // A connector can offer the HDCP properties without the means to use them, so
++  // the forced level comes before the controller.
++  const int forced_level = Properties::ForceHdcpLevel();
++  if (forced_level == 0) {
++    ALOGI("HDCP requested to start (forced kType0)");
++    hwc_->SendHdcpLevelsChangedEventToClient(handle_, HdcpContentType::kType0);
++    return true;
++  }
++  if (forced_level == 1) {
++    ALOGI("HDCP requested to start (forced kType1)");
++    hwc_->SendHdcpLevelsChangedEventToClient(handle_, HdcpContentType::kType1);
++    return true;
++  }
+   if (hdcpcon_ == nullptr) {
+-    const int forced_level = Properties::ForceHdcpLevel();
+-    if (forced_level == 0) {
+-      ALOGI("HDCP requested to start (forced kType0)");
+-      hwc_->SendHdcpLevelsChangedEventToClient(handle_, HdcpContentType::kType0);
+-      return true;
+-    }
+-    if (forced_level == 1) {
+-      ALOGI("HDCP requested to start (forced kType1)");
+-      hwc_->SendHdcpLevelsChangedEventToClient(handle_, HdcpContentType::kType1);
+-      return true;
+-    }
+     ALOGE(
+         "HDCP requested, but HDCP properties not available on that "
+         "display");
+@@ -1894,20 +1885,63 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
                          config->mode.GetRawMode().vdisplay);
  }
  

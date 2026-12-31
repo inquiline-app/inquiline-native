@@ -53,4 +53,8 @@ if part_of != "ring":
     t = [int(l.split(b"[")[1].split()[0]) for l in book("Trackpad").splitlines()]; assert t == list(range(t[0], 60000)) and 0 < t[0], (t[0], t[-1])
     assert b"doorbell" in book("Bluetooth") and b"sound: x" in book("Sound") and book("Sleep").count(b"\n") == 2 and b"APCALL" in book("External display") and b"load 80%, 1398 MHz, wanted 1340 MHz\n" in book("Graphics")
     p.kill(); p.wait(); c.close(); p, c = start(); k(7, 10, "hci_bcm4377 0000:01: second"); time.sleep(1.4); assert b"doorbell" in book("Bluetooth") and b"second" in book("Bluetooth") and b"early android" in book("")
+    # INQ_QUIET: no switch is touched, everything goes to the ring, the books stay as they were.
+    p.kill(); p.wait(); c.close(); [open(d + "/r" + f, "w").close() for f in sw]; old = book("Bluetooth"); os.environ["INQ_QUIET"] = "1"; p, c = start(); del os.environ["INQ_QUIET"]
+    k(7, 11, "hci_bcm4377 0000:01: quiet"); msg(c, 9, b"quiet android"); time.sleep(1.4)
+    assert not any(open(d + "/r" + f).read() for f in sw) and book("Bluetooth") == old and b"0000:01: quiet" in book("") and b"quiet android" in book(""); print("INQ_QUIET: hicbir ayrinti acilmadi TAMAM")
     p.kill(); p.wait(); c.close(); shutil.rmtree(d); print("defterler: ayri, dolunca yalniz kendini siler (son", len(t), "trackpad satiri), yeniden baslayinca surer TAMAM")

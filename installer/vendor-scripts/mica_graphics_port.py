@@ -130,8 +130,9 @@ on early-init
  # Recorder: Android's and the kernel's messages, compressed, in the unused recovery_a partition, the newest
  # over the oldest. macOS reads them there when Android does not start any more. Nothing leaves the Mac.
  add('bin/inq-recorder',(GUEST/'recorder'/'inq-recorder').read_bytes(),'inquiline_recorder_exec',0o755)
+ quiet=b'    setenv INQ_QUIET 1\n' if os.environ.get('INQ_QUIET') else b''       # no detailed messages of the drivers
  add('etc/init/inq-recorder.rc',b'''service vendor.inq-recorder /vendor/bin/inq-recorder /dev/block/by-name/recovery_a
-    user root
+'''+quiet+b'''    user root
     group root log
     capabilities SYSLOG
     task_profiles ServiceCapacityLow
@@ -207,6 +208,14 @@ on post-fs-data
  # Copy protection (HDCP) on a connected screen: when an app asks for it, not each time a screen is
  # plugged in. A screen that refuses it is asked again and again and can go dark for a moment.
  props['vendor.hwc.drm.enable_hdcp_on_hotplug']='0'
+ # When Android starts to draw a frame, counted from the screen's refresh. Apple's display controller
+ # reports the frame before as shown up to 2.5 ms after the refresh on an external display; asked
+ # after 1 ms, Android's own value, it still counts as on its way, and every other frame is skipped.
+ props['ro.surface_flinger.vsync_sf_event_phase_offset_ns']='3500000'
+ # An external display counts as secure, as on Android before 17. Android 17 hides every window
+ # marked secure, its own password pages too, on a display without HDCP, which needs the Secure
+ # Enclave's driver; that one writes to macOS's own store and stays out.
+ props['vendor.hwc.drm.force_hdcp_level']='0'
  # Audio HAL: ALSA ring of 8 x 1024 frames, twice the 4096-frame HAL buffer, so a late reader
  # or writer has one buffer of slack instead of overrunning (capture dropouts heard as crackle).
  props['ro.hardware.audio.tinyalsa.period_count']='8'
@@ -216,6 +225,11 @@ on post-fs-data
  props['ro.vendor.hwc.use_overlay_planes']='0'
  # Bluetooth sound is encoded by Android itself; the stock value hands it to Qualcomm's sound chip.
  props['ro.bluetooth.a2dp_offload.supported']='false'
+ # Bluetooth LE: once connected, Android slows every link to 30-50 ms. A mouse then moves
+ # at 22 steps a second until it asks for its own rate, half a minute later. Keep 15 ms,
+ # what the link starts with; a device that asks for another rate still gets it.
+ props['bluetooth.core.le.min_connection_interval_relaxed']='12'
+ props['bluetooth.core.le.max_connection_interval_relaxed']='12'
  # Apple silicon runs Linux KVM, not Qualcomm's Gunyah: no protected VMs, so no Trusty
  # security VM (KeyMint and Gatekeeper are the software ones). The stock values make init
  # start the Trusty VM launcher again and again; it aborts each time.

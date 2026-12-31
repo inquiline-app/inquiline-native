@@ -86,6 +86,9 @@ def build_vendor(kit, tools, python, stock_vendor, fw, files, work, super_src, s
            "INQ_TEST": str(test) if test.exists() else "",
            "INQ_MOTION": "1" if motion else "", "INQ_BATTERY": "1" if battery() else "", "INQ_CHIP": chip(), "INQ_CPU": json.dumps(cpu),
            "INQ_HEAT": json.dumps(heat),
+           # MacBook Neo, for now: its external display stays black since the drivers' detailed messages are switched on.
+           # Not proven; without them we see whether they are the reason.
+           "INQ_QUIET": "1" if device() == "j700" else "",
            "INQ_VENDOR": str(stock_vendor), "INQ_OUT": str(work / "out"), "INQ_TOOLS": str(tools)}
     r = subprocess.run([str(python), "-B", str(kit / "ws/scripts/make_mica_security_port.py")],
                        env=env, capture_output=True, text=True)

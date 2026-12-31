@@ -112,11 +112,14 @@ int main(int argc, char **argv) {
   klog("pty %s -> %s", link, sn);
 
   int s = open_user_channel();
+  // The controller came back without what Android had set up in it. Tell Android, which then starts
+  // its Bluetooth again, with its next command; a Reset means it is starting anyway.
+  int lost = 0;
   uint8_t in[4096 + 8]; size_t have = 0; uint8_t pkt[4096 + 8];
   for (;;) {
     struct pollfd p[2] = { { s, POLLIN, 0 }, { m, POLLIN, 0 } };
     if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-    if (p[0].revents & (POLLERR | POLLHUP)) { klog("user channel closed"); close(s); s = open_user_channel(); continue; }
+    if (p[0].revents & (POLLERR | POLLHUP)) { klog("user channel closed"); close(s); s = open_user_channel(); lost = 1; continue; }
     if (p[0].revents & POLLIN) {
       ssize_t r = read(s, pkt, sizeof pkt);
       if (r > 0) { fixup_event(pkt, r); ssize_t o = 0; while (o < r) { ssize_t w = write(m, pkt + o, r - o); if (w <= 0) break; o += w; } }
@@ -129,8 +132,14 @@ int main(int argc, char **argv) {
           long l = h4_len(in, have);
           if (l < 0) { klog("bad H4 type 0x%02x, dropping %zu bytes", in[0], have); have = 0; break; }
           if (l == 0 || (size_t)l > have) break;
-          fixup_command(in, l);
-          if (write(s, in, l) < 0) klog("send: %s", strerror(errno));
+          if (lost && in[0] == 1 && in[1] == 0x03 && in[2] == 0x0c) lost = 0;  // HCI Reset
+          if (lost) {
+            static const uint8_t hw_error[] = { 4, 0x10, 1, 0 };
+            if (lost == 1 && write(m, hw_error, sizeof hw_error) == sizeof hw_error) { klog("controller started again, told Android"); lost = 2; }
+          } else {
+            fixup_command(in, l);
+            if (write(s, in, l) < 0) klog("send: %s", strerror(errno));
+          }
           memmove(in, in + l, have - l); have -= l;
         }
         if (have == sizeof in) have = 0;

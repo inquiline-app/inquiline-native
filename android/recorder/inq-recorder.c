@@ -11,6 +11,8 @@
 // kind of hardware, so that a trackpad that says much cannot push out anything else. A book is a small ring of its own
 // at the end of the partition; its segments start with "INQDET01" and have the book's name behind the CRC.
 //
+// With INQ_QUIET in the environment nothing is switched on: only the usual messages, all in the ring.
+//
 //   inq-recorder PARTITION [logd socket] [kernel messages] [graphics file] [folder put before the switches' paths]
 #define _GNU_SOURCE
 #include <errno.h>
@@ -65,7 +67,7 @@ static struct book all = { .name = "" }, own[] = {
   { .name = "Graphics" },                                 // from graphics() below
 };
 #define OWNS (sizeof own / sizeof *own)
-static int disk;
+static int disk, quiet;
 static uint64_t seq, run;
 
 static int64_t ms(clockid_t c) { struct timespec t; clock_gettime(c, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
@@ -154,7 +156,7 @@ static void say(const char *before) {
 
 // The book of a message of the kernel. "7..." in says: only a message for developers (level 7), and it starts so.
 static struct book *whose(unsigned level, const char *t) {
-  if (own[0].segs)
+  if (own[0].segs && !quiet)
     for (unsigned i = 0; i < OWNS; i++)
       for (unsigned j = 0; j < 12 && own[i].says[j]; j++) {
         const char *w = own[i].says[j];
@@ -210,7 +212,8 @@ int main(int argc, char **argv) {
   run = ms(CLOCK_REALTIME); fresh(&all);
   const char *load = argc > 4 ? argv[4] : "/sys/devices/platform/soc*/*.gpu/agx_stats";
   int gpu = -1; int64_t looked = 0, since = ms(CLOCK_BOOTTIME);
-  if (own[0].segs) { say(argc > 5 ? argv[5] : ""); gpu = graphics_file(load); }
+  quiet = !!getenv("INQ_QUIET");
+  if (own[0].segs && !quiet) { say(argc > 5 ? argv[5] : ""); gpu = graphics_file(load); }
   static uint8_t b[16384]; struct entry last = {0};
   struct pollfd p[2] = { { logd(sock, &last), POLLIN, 0 }, { open(kmsg, O_RDONLY | O_NONBLOCK | O_CLOEXEC), POLLIN, 0 } };
   if (p[0].fd < 0) { fprintf(stderr, "no logd: %s\n", strerror(errno)); return 1; }
@@ -220,7 +223,7 @@ int main(int argc, char **argv) {
     if (pending && now >= due) { commit_all(); due = 0; continue; }
     if (!pending) due = 0;
     if (poll(p, 2, pending ? (int)(due - now) : -1) < 0 && errno != EINTR) return 1;
-    if (own[0].segs && (gpu >= 0 || now - since < 60000) && (p[0].revents || p[1].revents) && (now = ms(CLOCK_BOOTTIME)) - looked >= 100) {
+    if (own[0].segs && !quiet && (gpu >= 0 || now - since < 60000) && (p[0].revents || p[1].revents) && (now = ms(CLOCK_BOOTTIME)) - looked >= 100) {
       looked = now; if (gpu < 0) gpu = graphics_file(load);     // their driver may come a little later
       if (gpu >= 0) graphics(gpu);
     }

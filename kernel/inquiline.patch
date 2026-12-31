@@ -2799,6 +2799,36 @@ index 7f55a7bc8..8442e2d75 100644
  		ret = -EACCES;
  	put_cred(tcred);
  	if (ret)
+diff --git a/net/bluetooth/hci_core.c b/net/bluetooth/hci_core.c
+index 255005916..a36e4577b 100644
+--- a/net/bluetooth/hci_core.c
++++ b/net/bluetooth/hci_core.c
+@@ -2899,6 +2899,12 @@ int hci_suspend_dev(struct hci_dev *hdev)
+ 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
+ 		return 0;
+ 
++	/* The user channel's owner runs the controller: answers to commands sent
++	 * from here would never arrive (see hci_rx_work()) and time out.
++	 */
++	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
++		return 0;
++
+ 	/* If powering down don't attempt to suspend */
+ 	if (mgmt_powering_down(hdev))
+ 		return 0;
+@@ -2930,6 +2936,12 @@ int hci_resume_dev(struct hci_dev *hdev)
+ 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
+ 		return 0;
+ 
++	/* The user channel's owner runs the controller: answers to commands sent
++	 * from here would never arrive (see hci_rx_work()) and time out.
++	 */
++	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
++		return 0;
++
+ 	/* If powering down don't attempt to resume */
+ 	if (mgmt_powering_down(hdev))
+ 		return 0;
 diff --git a/sound/soc/apple/mca.c b/sound/soc/apple/mca.c
 index 577eb9e9e..08c7966a3 100644
 --- a/sound/soc/apple/mca.c
