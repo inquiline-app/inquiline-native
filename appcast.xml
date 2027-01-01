@@ -3,6 +3,15 @@
     <channel>
         <title>Inquiline Native</title>
         <item>
+            <title>Inquiline Native 1.9</title>
+            <pubDate>Fri, 01 Jan 2027 21:23:17 -0000</pubDate>
+            <sparkle:version>13</sparkle:version>
+            <sparkle:shortVersionString>1.9</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://github.com/inquiline-app/inquiline-native/releases/tag/v1.9</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/inquiline-app/inquiline-native/releases/download/v1.9/Inquiline-Native-1.9-arm64.dmg" sparkle:edSignature="7m9wTyu+owPvZskJek84NOrs7ns+znIZgenGLRPKRmqmp/8T/Mfj/Q2G3OH6ZnsDlDVl3VPJUJW3OaObb7TtDA==" length="182972873" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>Inquiline Native 1.8</title>
             <pubDate>Thu, 31 Dec 2026 11:47:40 -0000</pubDate>
             <sparkle:version>12</sparkle:version>
