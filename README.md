@@ -19,13 +19,15 @@
 
 These people run it on their Macs and told us. Thank you!
 
-| Mac | Confirmed by |
-|---|---|
-| MacBook Neo | [@renbexren](https://github.com/renbexren) ([#5](https://github.com/inquiline-app/inquiline-native/issues/5)). 5 GHz Wi-Fi may not connect |
-| MacBook Air 13″ (M3) | [@GeantW0rld](https://github.com/GeantW0rld) ([#4](https://github.com/inquiline-app/inquiline-native/issues/4)) |
-| MacBook Pro 13″ (M1) | [@xit3a](https://github.com/xit3a) ([#2](https://github.com/inquiline-app/inquiline-native/issues/2)). The trackpad can freeze |
-| MacBook Air 13″ (M1) | [@Nathan1887](https://github.com/Nathan1887) ([#1](https://github.com/inquiline-app/inquiline-native/issues/1)) |
-| MacBook Air 15″ (M2), Mac mini (M4) | [@mehmedian](https://github.com/mehmedian) |
+| Mac | Confirmed by | Known issues |
+|---|---|---|
+| MacBook Neo | [@renbexren](https://github.com/renbexren) ([#5](https://github.com/inquiline-app/inquiline-native/issues/5)) | 5 GHz Wi-Fi may not connect, an external display may stay dark |
+| MacBook Air 13″ (M3) | [@GeantW0rld](https://github.com/GeantW0rld) ([#4](https://github.com/inquiline-app/inquiline-native/issues/4)) | |
+| MacBook Air 15″ (M2) | [@mehmedian](https://github.com/mehmedian) | |
+| MacBook Pro 2021 (M1 Pro) | [@b1t0y](https://github.com/b1t0y) ([#8](https://github.com/inquiline-app/inquiline-native/issues/8)) | |
+| MacBook Pro 13″ (M1) | [@xit3a](https://github.com/xit3a) ([#2](https://github.com/inquiline-app/inquiline-native/issues/2)) | The trackpad can freeze |
+| MacBook Air 13″ (M1) | [@Nathan1887](https://github.com/Nathan1887) ([#1](https://github.com/inquiline-app/inquiline-native/issues/1)) | |
+| Mac mini (M4) | [@mehmedian](https://github.com/mehmedian) | |
 
 **Does it work on yours?** [Open an issue](https://github.com/inquiline-app/inquiline-native/issues/new) and I'll add you.
 
