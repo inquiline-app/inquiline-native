@@ -111,6 +111,21 @@ index 0d2bf67c..9d27fe28 100644
  
    private:
      ChildInterface<ITelephony> mTelephony;
+diff --git a/audio/aidl/default/include/core-impl/ModuleUsbBase.h b/audio/aidl/default/include/core-impl/ModuleUsbBase.h
+index 7f5c7cd9..8d845393 100644
+--- a/audio/aidl/default/include/core-impl/ModuleUsbBase.h
++++ b/audio/aidl/default/include/core-impl/ModuleUsbBase.h
+@@ -54,6 +54,10 @@ class ModuleUsbBase : public ModuleAlsa {
+     ndk::ScopedAStatus setMicMute(bool in_mute) override;
+     ndk::ScopedAStatus onMasterMuteChanged(bool mute) override;
+     ndk::ScopedAStatus onMasterVolumeChanged(float volume) override;
++    ndk::ScopedAStatus getVendorParameters(const std::vector<std::string>& in_ids,
++                                           std::vector<VendorParameter>* _aidl_return) override;
++    ndk::ScopedAStatus setVendorParameters(const std::vector<VendorParameter>& in_parameters,
++                                           bool in_async) override;
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core
 diff --git a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
 index cc20b441..b849d689 100644
 --- a/audio/aidl/default/include/core-impl/StreamPrimary.h
@@ -174,6 +189,26 @@ index cc20b441..b849d689 100644
  };
  
  class StreamInPrimary final : public StreamIn, public StreamPrimary, public StreamInHwGainHelper {
+diff --git a/audio/aidl/default/include/core-impl/StreamUsb.h b/audio/aidl/default/include/core-impl/StreamUsb.h
+index 694fccf3..7bb6157f 100644
+--- a/audio/aidl/default/include/core-impl/StreamUsb.h
++++ b/audio/aidl/default/include/core-impl/StreamUsb.h
+@@ -31,6 +31,7 @@ class StreamUsb : public StreamAlsa {
+     StreamUsb(StreamContext* context, const Metadata& metadata);
+ 
+     // Methods of 'DriverInterface'.
++    ::android::status_t start() override;
+     ::android::status_t transfer(void* buffer, size_t frameCount, size_t* actualFrameCount,
+                                  int32_t* latencyMs) override;
+ 
+@@ -39,6 +40,7 @@ class StreamUsb : public StreamAlsa {
+ 
+   protected:
+     std::vector<alsa::DeviceProfile> getDeviceProfiles() override;
++    float getOutputGain();
+ 
+     mutable std::mutex mLock;
+     std::vector<alsa::DeviceProfile> mConnectedDeviceProfiles GUARDED_BY(mLock);
 diff --git a/audio/aidl/default/primary/PrimaryMixer.h b/audio/aidl/default/primary/PrimaryMixer.h
 index 760d42f3..4df8ea7c 100644
 --- a/audio/aidl/default/primary/PrimaryMixer.h
@@ -411,3 +446,270 @@ index cbcefde7..143c98fe 100644
      if (devices.empty() || devices[0].address.getTag() != AudioDeviceAddress::id) {
          return kDefaultCardAndDeviceId;
      }
+diff --git a/audio/aidl/default/usb/ModuleUsbBase.cpp b/audio/aidl/default/usb/ModuleUsbBase.cpp
+index 510962a7..5f4fda0d 100644
+--- a/audio/aidl/default/usb/ModuleUsbBase.cpp
++++ b/audio/aidl/default/usb/ModuleUsbBase.cpp
+@@ -14,11 +14,17 @@
+  * limitations under the License.
+  */
+ 
++#include <algorithm>
++#include <map>
++#include <optional>
++#include <string>
+ #include <vector>
+ 
+ #define LOG_TAG "AHAL_ModuleUsb"
+ #include <Log.h>
+ #include <Utils.h>
++#include <android-base/parseint.h>
++#include <android/binder_parcel_utils.h>
+ 
+ #include "UsbAlsaMixerControl.h"
+ #include "alsa/UtilsAlsa.h"
+@@ -36,6 +42,39 @@ using aidl::android::media::audio::common::MicrophoneInfo;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++namespace {
++
++// On a desktop, Android does not change the volume of USB outputs itself. DesktopAudioVolumeService
++// of the system server hands it to the audio HAL as vendor parameters, and reads back the result to
++// show it on the volume slider:
++//   card_id, device_id    the output
++//   vol_idx               its volume now, or the one to set, 0 to 100
++//   adjust_vol_dir        1 or -1: one step up or down from there, 0: set it
++constexpr char kCardId[] = "dras.usb.output.card_id";
++constexpr char kDeviceId[] = "dras.usb.output.device_id";
++constexpr char kVolume[] = "dras.usb.output.vol_idx";
++constexpr char kDirection[] = "dras.usb.output.adjust_vol_dir";
++// One of the 15 steps of the media volume, rounded so that it always reaches the next one.
++constexpr int kVolumeStep = 7;
++
++// What the desktop's parameter parser puts into a vendor parameter: the value, as a string.
++struct ParameterValue {
++    static constexpr const char* descriptor =
++            "desktop_audio_common_VendorParameterValue_"
++            "fab4753e26324921d0cfaa1025fec782a0073ee6b607329619b08687a6f7a9b9";
++    static const ::ndk::parcelable_stability_t _aidl_stability = ::ndk::STABILITY_VINTF;
++    std::string value;
++
++    binder_status_t readFromParcel(const AParcel* parcel) {
++        return ::ndk::AParcel_readString(parcel, &value);
++    }
++    binder_status_t writeToParcel(AParcel* parcel) const {
++        return ::ndk::AParcel_writeString(parcel, value);
++    }
++};
++
++}  // namespace
++
+ bool ModuleUsbBase::isUsbDevicePort(const AudioPort& audioPort) {
+     return audioPort.ext.getTag() == AudioPortExt::Tag::device &&
+            audioPort.ext.get<AudioPortExt::Tag::device>().device.type.connection ==
+@@ -115,4 +154,45 @@ ndk::ScopedAStatus ModuleUsbBase::onMasterVolumeChanged(float volume) {
+     return usb::UsbAlsaMixerControl::getInstance().setMasterVolume(volume);
+ }
+ 
++ndk::ScopedAStatus ModuleUsbBase::getVendorParameters(const std::vector<std::string>& in_ids,
++                                                      std::vector<VendorParameter>* _aidl_return) {
++    if (in_ids != std::vector<std::string>{kVolume}) {
++        return ModuleAlsa::getVendorParameters(in_ids, _aidl_return);
++    }
++    const auto volume = usb::UsbAlsaMixerControl::getInstance().getLastOutputVolume();
++    if (!volume.has_value()) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
++    }
++    VendorParameter parameter{.id = kVolume};
++    parameter.ext.setParcelable(ParameterValue{.value = std::to_string(*volume)});
++    _aidl_return->push_back(std::move(parameter));
++    return ndk::ScopedAStatus::ok();
++}
++
++ndk::ScopedAStatus ModuleUsbBase::setVendorParameters(
++        const std::vector<VendorParameter>& in_parameters, bool in_async) {
++    std::map<std::string, int> values;
++    for (const auto& parameter : in_parameters) {
++        if (parameter.id != kCardId && parameter.id != kDeviceId && parameter.id != kVolume &&
++            parameter.id != kDirection) {
++            return ModuleAlsa::setVendorParameters(in_parameters, in_async);
++        }
++        std::optional<ParameterValue> value;
++        int number;
++        if (parameter.ext.getParcelable(&value) != STATUS_OK || !value.has_value() ||
++            !::android::base::ParseInt(value->value, &number)) {
++            LOG(ERROR) << __func__ << ": failed to read the value of \"" << parameter.id << "\"";
++            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++        }
++        values[parameter.id] = number;
++    }
++    if (values.count(kCardId) == 0 || values.count(kVolume) == 0) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    const int direction = std::clamp(values[kDirection], -1, 1);
++    usb::UsbAlsaMixerControl::getInstance().setOutputVolume(
++            values[kCardId], std::clamp(values[kVolume] + direction * kVolumeStep, 0, 100));
++    return ndk::ScopedAStatus::ok();
++}
++
+ }  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/usb/StreamUsb.cpp b/audio/aidl/default/usb/StreamUsb.cpp
+index abfe011c..103848a5 100644
+--- a/audio/aidl/default/usb/StreamUsb.cpp
++++ b/audio/aidl/default/usb/StreamUsb.cpp
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <cmath>
+ #include <limits>
+ 
+ #define LOG_TAG "AHAL_StreamUsb"
+@@ -59,6 +60,17 @@ ndk::ScopedAStatus StreamUsb::setConnectedDevices(
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++::android::status_t StreamUsb::start() {
++    if (const auto status = StreamAlsa::start(); status != ::android::OK) return status;
++    if (!mIsInput && !mAlsaDeviceProxies.empty()) mGain = getOutputGain();
++    return ::android::OK;
++}
++
++float StreamUsb::getOutputGain() {
++    return usb::UsbAlsaMixerControl::getInstance().getOutputGain(
++            mAlsaDeviceProxies[0].getProfile()->card);
++}
++
+ ::android::status_t StreamUsb::transfer(void* buffer, size_t frameCount, size_t* actualFrameCount,
+                                         int32_t* latencyMs) {
+     if (mConnectedDevicesUpdated.load(std::memory_order_acquire)) {
+@@ -67,6 +79,12 @@ ndk::ScopedAStatus StreamUsb::setConnectedDevices(
+         *latencyMs = StreamDescriptor::LATENCY_UNKNOWN;
+         return ::android::OK;
+     }
++    if (!mIsInput && !mAlsaDeviceProxies.empty()) {
++        // Halfway with every buffer, so that a volume step is not heard as a click.
++        const float wanted = getOutputGain();
++        const float next = (mGain + wanted) / 2;
++        mGain = std::abs(next - wanted) < wanted / 100 + 1e-5f ? wanted : next;
++    }
+     return StreamAlsa::transfer(buffer, frameCount, actualFrameCount, latencyMs);
+ }
+ 
+diff --git a/audio/aidl/default/usb/UsbAlsaMixerControl.cpp b/audio/aidl/default/usb/UsbAlsaMixerControl.cpp
+index 44f72b09..a8798b74 100644
+--- a/audio/aidl/default/usb/UsbAlsaMixerControl.cpp
++++ b/audio/aidl/default/usb/UsbAlsaMixerControl.cpp
+@@ -14,6 +14,10 @@
+  * limitations under the License.
+  */
+ 
++#include <algorithm>
++#include <cmath>
++#include <iterator>
++
+ #define LOG_TAG "AHAL_UsbAlsaMixerControl"
+ #include <Log.h>
+ 
+@@ -23,6 +27,30 @@
+ 
+ namespace aidl::android::hardware::audio::core::usb {
+ 
++namespace {
++
++// Until the framework has told the volume (it does so after the device is connected), a card plays
++// at the volume chosen last; before there is one, quietly.
++constexpr int kInitialVolumePercent = 7;
++
++// Headphones are as loud on USB as on the headphone jack: this is the curve of the framework for
++// media on headsets, DEFAULT_MEDIA_VOLUME_CURVE of the audio policy.
++float gainFromPercent(int percent) {
++    static constexpr struct { int percent; float millibels; } kCurve[] = {
++            {1, -5800}, {20, -4000}, {60, -1700}, {100, 0}};
++    if (percent <= 0) return 0.0f;
++    if (percent >= 100) return 1.0f;
++    const auto* to = std::find_if(std::begin(kCurve) + 1, std::end(kCurve),
++                                  [&](const auto& point) { return percent <= point.percent; });
++    const auto* from = to - 1;
++    const float millibels = from->millibels + (to->millibels - from->millibels) *
++                                                      (percent - from->percent) /
++                                                      (to->percent - from->percent);
++    return std::pow(10.0f, millibels / 2000.0f);
++}
++
++}  // namespace
++
+ // static
+ UsbAlsaMixerControl& UsbAlsaMixerControl::getInstance() {
+     static UsbAlsaMixerControl gInstance;
+@@ -44,6 +72,7 @@ void UsbAlsaMixerControl::setDeviceConnectionState(int card, bool masterMuted, f
+     } else {
+         const std::lock_guard guard(mLock);
+         mMixerControls.erase(card);
++        mOutputGains.erase(card);
+     }
+ }
+ 
+@@ -84,6 +113,26 @@ ndk::ScopedAStatus UsbAlsaMixerControl::setVolumes(int card, const std::vector<f
+     return alsaMixer->setVolumes(volumes);
+ }
+ 
++void UsbAlsaMixerControl::setOutputVolume(int card, int percent) {
++    const float gain = gainFromPercent(percent);
++    LOG(DEBUG) << __func__ << ": card=" << card << ", percent=" << percent << ", gain=" << gain;
++    const std::lock_guard guard(mLock);
++    mOutputGains[card] = gain;
++    mLastOutputVolume = percent;
++}
++
++std::optional<int> UsbAlsaMixerControl::getLastOutputVolume() {
++    const std::lock_guard guard(mLock);
++    return mLastOutputVolume;
++}
++
++float UsbAlsaMixerControl::getOutputGain(int card) {
++    const std::lock_guard guard(mLock);
++    const auto [it, isNew] = mOutputGains.try_emplace(card, 0.0f);
++    if (isNew) it->second = gainFromPercent(mLastOutputVolume.value_or(kInitialVolumePercent));
++    return it->second;
++}
++
+ std::shared_ptr<alsa::Mixer> UsbAlsaMixerControl::getAlsaMixer(int card) {
+     const std::lock_guard guard(mLock);
+     const auto it = mMixerControls.find(card);
+diff --git a/audio/aidl/default/usb/UsbAlsaMixerControl.h b/audio/aidl/default/usb/UsbAlsaMixerControl.h
+index c3265f8f..8e81ec4d 100644
+--- a/audio/aidl/default/usb/UsbAlsaMixerControl.h
++++ b/audio/aidl/default/usb/UsbAlsaMixerControl.h
+@@ -19,6 +19,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <vector>
+ 
+ #include <android-base/thread_annotations.h>
+@@ -41,6 +42,13 @@ class UsbAlsaMixerControl {
+     // The volume settings can be different on sound cards. It is controlled by streams.
+     ndk::ScopedAStatus setVolumes(int card, const std::vector<float>& volumes);
+ 
++    // The volume of a card in percent, for everything that plays on it. Sound cards differ in
++    // which volume controls they have and how those are scaled, many have none, so it is not
++    // passed to the card: the streams scale the samples by 'getOutputGain'.
++    void setOutputVolume(int card, int percent);
++    std::optional<int> getLastOutputVolume();
++    float getOutputGain(int card);
++
+   private:
+     std::shared_ptr<alsa::Mixer> getAlsaMixer(int card);
+     std::map<int, std::shared_ptr<alsa::Mixer>> getAlsaMixers();
+@@ -49,6 +57,8 @@ class UsbAlsaMixerControl {
+     // A map whose key is the card number and value is a shared pointer to corresponding
+     // AlsaMixer object.
+     std::map<int, std::shared_ptr<alsa::Mixer>> mMixerControls GUARDED_BY(mLock);
++    std::map<int, float> mOutputGains GUARDED_BY(mLock);
++    std::optional<int> mLastOutputVolume GUARDED_BY(mLock);
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core::usb

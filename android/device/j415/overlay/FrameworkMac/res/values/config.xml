@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <bool name="config_deprioritizeHdmiAudioDefault">false</bool>
+    <!-- The loud volume warning: on USB headphones from the same step as on the headphone jack
+         (config_safe_media_volume_index, 10 of 15). Android's default of -37 dB is step 3. -->
+    <integer name="config_safe_media_volume_usb_mB">-1300</integer>
 </resources>

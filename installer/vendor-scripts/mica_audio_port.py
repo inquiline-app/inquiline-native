@@ -27,6 +27,9 @@ def apply(add,original):
  add('apex/com.android.hardware.audio.apex',(MAC/'com.android.hardware.audio.apex').read_bytes(),'vendor_apex_file')
  # The new official APEX owns this interface; remove the duplicate declaration.
  add('etc/vintf/manifest/bluetooth_audio.xml',b'<manifest version="1.0" type="device"/>\n','vendor_configs_file')
+ # AOSP's USB sound module (headsets, DACs, microphones) is in that APEX, but AOSP leaves its declaration
+ # to the device that lists the module in its policy, as ours does.
+ add('etc/vintf/manifest/audio_usb.xml',b'<manifest version="1.0" type="device">\n  <hal format="aidl">\n    <name>android.hardware.audio.core</name>\n    <version>5</version>\n    <fqname>IModule/usb</fqname>\n  </hal>\n</manifest>\n','vendor_configs_file')
  # No Qualcomm hotword DSP exists here. An advertised but absent AIDL
  # sound-trigger service makes system_server wait forever (it trips the watchdog).
  add('etc/vintf/manifest/soundtrigger.qti.xml',b'<manifest version="1.0" type="device"/>\n','vendor_configs_file')
