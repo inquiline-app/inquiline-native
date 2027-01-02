@@ -5,6 +5,8 @@ No Mac is named here. Aurora's own code (../aurora, unchanged) does the work, fo
   collect()   this model's tuning from Apple's restore image that Aurora pins, read by ranges and
               checked against Aurora's list, with this unit's own calibration from its IORegistry.
               It stays on the user's own startup partition (vendorfw/audio-tuning).
+              Apple's settings for some Macs leave out values that macOS adds by itself. Aurora's
+              speaker_upgrade adds them, from the same restore image.
   describe()  compiles it for this board and derives the amplifiers' wiring from the device tree:
               params.bin and wiring.conf for Android (/vendor/etc/speakerguardd).
   describe_mic()  compiles the microphone chain of the same tuning: mic.bin. A Mac without a
@@ -75,6 +77,21 @@ def _stage(board, root):
         p.write_bytes(data)
     return build
 
+def _complete(audiodsp):
+    """Aurora's reader of the values that Apple's settings leave out: from the restore image's own AudioDSP,
+    where its collector would ask the macOS that runs now, which can be another version."""
+    firmware = _firmware("lsm2_fill").__package__
+    importlib.import_module("speaker_upgrade")
+    sys.modules.setdefault("speaker_upgrade.asahi_firmware", sys.modules[firmware])
+    provider = importlib.import_module("speaker_upgrade.fill_provider").default_provider()
+    digest = hashlib.sha256(Path(audiodsp).read_bytes()).hexdigest()
+    return lambda path, effect, files: provider.read_parameters(path, effect, files, audiodsp, digest)
+
+def _incomplete(c):
+    """Whether a bundle still lacks values that Apple's settings leave out. Its speakers would stay off."""
+    fill = _firmware("lsm2_fill")
+    return fill.needs_fill(c.bundle) and fill.NAME not in c.bundle
+
 def collect(board, dest, stage=_stage):
     """Writes dest/audio-tuning. Without the network it raises: the caller can be run again."""
     at = _firmware("audio_tuning")
@@ -84,17 +101,19 @@ def collect(board, dest, stage=_stage):
             if build and argv[:3] == ["sysctl", "-n", "kern.osversion"]:
                 return subprocess.CompletedProcess(argv, 0, build.encode() + b"\n", b"")
             return subprocess.run(argv, **kw)
+        at.lsm2_fill.isolated_read_parameters = _complete(f"{t}/{AUDIODSP}")
         c = at.AudioTuningFWCollection(tunings_root=f"{t}/{ROOT}", audiodsp=f"{t}/{AUDIODSP}", run=run, buzzkill=True)
         if not c.write_fallback(str(dest)):
             raise NoSpeakers("this Mac's speaker tuning could not be collected")
 
 def usable(dest):
-    """Whether dest/audio-tuning is a whole bundle of this very Mac."""
+    """Whether dest/audio-tuning is a whole bundle of this very Mac. Aurora's installer, which writes it first,
+    leaves the missing values to the installed system; here they are added before Android is built."""
     at = _firmware("audio_tuning")
     if not (Path(dest) / FOLDER / at.MANIFEST).exists():
         return False
     c = at.AudioTuningFWCollection(str(dest))
-    if not c.bundle:
+    if not c.bundle or _incomplete(c):
         return False
     m = json.loads(c.bundle[at.MANIFEST])
     return (m.get("board"), m.get("unit_id")) == at.probe_identity()
@@ -186,8 +205,15 @@ def describe(bundle, board, unit, kit, tools, out):
     (out / "wiring.conf").write_text(text)
 
 def build(vendorfw, board, kit, tools, out):
-    """Everything Android needs for this Mac's speakers and microphones, in out. False: the speakers stay off."""
-    for n in ("params.bin", "wiring.conf", "mic.bin"):
+    """Everything Android needs for this Mac's speakers and microphones, in out. False: the speakers stay off.
+    off.txt then says why: inq-speakerguard repeats it in Android's log, so a report from there has the reason too."""
+    def off(what, e):
+        logging.warning("%s stay off: %s", what, e)
+        e = str(e).replace(str(tools) + "/", "")      # no folder of this Mac in a report
+        Path(out).mkdir(parents=True, exist_ok=True)
+        with open(Path(out) / "off.txt", "a") as f:
+            f.write(f"{what} stay off: {' '.join(e.split())[:300]}\n")
+    for n in ("params.bin", "wiring.conf", "mic.bin", "off.txt"):
         (Path(out) / n).unlink(missing_ok=True)
     try:
         if not usable(vendorfw):
@@ -196,14 +222,14 @@ def build(vendorfw, board, kit, tools, out):
         if unit is None:
             raise NoSpeakers("this Mac's identity is not readable")
     except NoSpeakers as e:
-        logging.warning("speakers and built-in microphones stay off: %s", e)
+        off("speakers and built-in microphones", e)
         return False
     ok = []
     for what, files, make in (("built-in microphones", ("mic.bin",), describe_mic), ("speakers", ("params.bin", "wiring.conf"), describe)):
         try:
             ok.append(make(Path(vendorfw) / FOLDER, board, unit, kit, tools, out) is not False)
         except NoSpeakers as e:
-            logging.warning("%s stay off: %s", what, e)
+            off(what, e)
             for n in files:
                 (Path(out) / n).unlink(missing_ok=True)
             ok.append(False)

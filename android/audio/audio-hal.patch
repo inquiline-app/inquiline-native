@@ -87,6 +87,103 @@ index d727dae3..14b5ae30 100644
      if (!kIsInput) {
          // Prevent kernel stalls from XRUN recovery: disable the stop threshold
          // and rely on the ALSA driver to automatically insert silence on underrun.
+diff --git a/audio/aidl/default/bluetooth/DevicePortProxy.cpp b/audio/aidl/default/bluetooth/DevicePortProxy.cpp
+index c4223645..53218277 100644
+--- a/audio/aidl/default/bluetooth/DevicePortProxy.cpp
++++ b/audio/aidl/default/bluetooth/DevicePortProxy.cpp
+@@ -17,9 +17,12 @@
+ #define LOG_TAG "AHAL_BluetoothAudioPort"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <mutex>
++#include <set>
+ #include <vector>
+ 
+ #include <Log.h>
+@@ -154,6 +157,39 @@ bool isA2dpSwOffloadAvailable() {
+            ::android::base::GetBoolProperty(kPropertySwOffload, false);
+ }
+ 
++// A headset has either its music link (A2DP) or its voice link (HFP). The Bluetooth stack leaves
++// stopping the music to the audio side (BTA_AV_FEAT_NO_SCO_SSPD), and when the headset's microphone
++// is opened first, the voice link is asked for with the music still running: the headset then does
++// not answer for seconds. So the voice ports stop the music first, and it stays stopped meanwhile.
++std::mutex gPortsMutex;  // taken before a port's own mutex, never in its callbacks
++std::set<BluetoothAudioPortAidl*> gPorts GUARDED_BY(gPortsMutex);
++std::atomic<int> gVoiceStarting = 0;
++
++struct VoiceStarting {
++    explicit VoiceStarting(bool voice) : mVoice(voice) {
++        if (!mVoice) return;
++        ++gVoiceStarting;
++        std::lock_guard guard(gPortsMutex);
++        for (auto* port : gPorts) {
++            if (port->isA2dp()) port->suspend();
++        }
++    }
++    ~VoiceStarting() {
++        if (mVoice) --gVoiceStarting;
++    }
++    const bool mVoice;
++};
++
++bool isVoiceOn() {
++    if (gVoiceStarting > 0) return true;
++    std::lock_guard guard(gPortsMutex);
++    return std::any_of(gPorts.begin(), gPorts.end(), [](const auto* port) {
++        if (!port->isHfp()) return false;
++        const auto state = port->getState();
++        return state != BluetoothStreamState::DISABLED && state != BluetoothStreamState::STANDBY;
++    });
++}
++
+ }  // namespace
+ 
+ BluetoothAudioPortAidl::BluetoothAudioPortAidl(std::optional<bool> supportsLowLatency)
+@@ -196,6 +232,10 @@ bool BluetoothAudioPortAidl::registerPort(const AudioDeviceDescription& descript
+         std::lock_guard guard(mCvMutex);
+         mState = BluetoothStreamState::STANDBY;
+     }
++    if (isOk) {
++        std::lock_guard guard(gPortsMutex);
++        gPorts.insert(this);
++    }
+     LOG(DEBUG) << __func__ << debugMessage();
+     return isOk;
+ }
+@@ -291,6 +331,10 @@ void BluetoothAudioPortAidl::unregisterPort() {
+         LOG(WARNING) << __func__ << debugMessage() << ": BluetoothAudioPortAidl is not in use";
+         return;
+     }
++    {
++        std::lock_guard guard(gPortsMutex);
++        gPorts.erase(this);
++    }
+     getSession()->unregisterControlResultCback(mCookie);
+     mCookie = ::aidl::android::hardware::bluetooth::audio::kObserversCookieUndefined;
+     mSession.reset();
+@@ -571,6 +615,9 @@ bool BluetoothAudioPortAidl::start() {
+         return false;
+     }
+ 
++    if (isA2dp() && isVoiceOn()) return false;
++    const VoiceStarting voiceStarting(isHfp() && getState() == BluetoothStreamState::STANDBY);
++
+     std::optional<bool> supports_low_latency;
+     bool already_started = false;
+     // 1. Check current state and wait for transient states to settle
+@@ -615,6 +662,7 @@ bool BluetoothAudioPortAidl::start() {
+                        << " during latency query";
+             return false;
+         }
++        if (isA2dp() && gVoiceStarting > 0) return false;
+         mSupportsLowLatency = supports_low_latency;
+         mState = BluetoothStreamState::STARTING;
+     }
 diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
 index 0d2bf67c..9d27fe28 100644
 --- a/audio/aidl/default/include/core-impl/ModulePrimary.h
@@ -713,3 +810,28 @@ index c3265f8f..8e81ec4d 100644
  };
  
  }  // namespace aidl::android::hardware::audio::core::usb
+diff --git a/bluetooth/audio/utils/aidl_session/BluetoothAudioSession.cpp b/bluetooth/audio/utils/aidl_session/BluetoothAudioSession.cpp
+index f69e7725..fe9c9aa2 100644
+--- a/bluetooth/audio/utils/aidl_session/BluetoothAudioSession.cpp
++++ b/bluetooth/audio/utils/aidl_session/BluetoothAudioSession.cpp
+@@ -66,7 +66,9 @@ BluetoothAudioSession::BluetoothAudioSession(const SessionType& session_type)
+     : session_type_(session_type),
+       stack_iface_(nullptr),
+       data_mq_(nullptr),
+-      fmq_write_timeout_ms_(IsHfpSoftwareSession(session_type) ? 0 : kFmqSendTimeoutMs),
++      // Wait for room as the other sessions do: the headset takes the sound at its own pace, and
++      // what did not fit at once used to be dropped, which was heard as crackling.
++      fmq_write_timeout_ms_(kFmqSendTimeoutMs),
+       fmq_read_timeout_ms_(IsHfpSoftwareSession(session_type) ? 0 : kFmqReceiveTimeoutMs) {}
+ 
+ /***
+@@ -1063,7 +1065,8 @@ size_t BluetoothAudioSession::OutWritePcmData(const void* buffer, size_t bytes)
+         size_t total_written = 0;
+         int initial_timeout_ms = fmq_write_timeout_ms_;
+         int timeout_ms = initial_timeout_ms;
+-        int poll_ms = kWritePollMs;
++        // the HFP queue holds 15 ms only
++        int poll_ms = IsHfpSoftwareSession(session_type_) ? 1 : kWritePollMs;
+         do {
+             std::unique_lock<std::recursive_mutex> lock(mutex_);
+             if (!IsSessionReadyInternal()) {

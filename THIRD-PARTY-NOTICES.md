@@ -15,6 +15,7 @@ What we change in the projects below is in this repository. For the parts under 
 | [Sparkle](https://sparkle-project.org) | 2.10.1 | MIT, with parts under other permissive licenses | <https://github.com/sparkle-project/Sparkle> | none |
 | [Aurora Silicon installer](https://github.com/aurora-silicon/aurora-installer), from the [Asahi Linux installer](https://github.com/AsahiLinux/asahi-installer) | ea98e86 | MIT | <https://github.com/aurora-silicon/aurora-installer> | `app/aurora-installer.patch` |
 | [aurora-speaker-tuning](https://github.com/aurora-silicon/speakerguardd) | e90a629 | MIT | <https://github.com/aurora-silicon/speakerguardd> | none |
+| speakerguardd's speaker file converter | e90a629 | MIT | <https://github.com/aurora-silicon/speakerguardd> | `installer/core/aurora/speaker_upgrade` |
 | [gbos-vm](https://github.com/skylartaylor/gbos-vm) image scripts | 3b08ed2 | MIT, © 2026 Skylar Taylor-Barrick | <https://github.com/skylartaylor/gbos-vm> | `installer/vendor-scripts` |
 | [CPython](https://www.python.org), built by python-build-standalone | 3.13.18 | PSF-2.0 | <https://github.com/astral-sh/python-build-standalone> | none |
 | [lz4](https://github.com/lz4/lz4) | 1.10.0 | BSD-2-Clause; the `lz4` program GPL-2.0-or-later | <https://github.com/lz4/lz4> | none |

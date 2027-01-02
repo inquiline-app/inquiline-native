@@ -318,11 +318,18 @@ static int choose_interface(void) {
     return e < 0 ? -1 : 0;
 }
 static void rest(void) { for (;;) pause(); }
+/* What the installer wrote when this Mac's speakers or microphones got no description (inqnative/speaker.py). */
+static void say_why(void) {
+    char l[360]; FILE *f = fopen(SPK_ETC "/off.txt", "re");
+    while (f && fgets(l, sizeof(l), f)) { l[strcspn(l, "\n")] = 0; say("the installer says: %s", l); }
+    if (f) fclose(f);
+}
 
 int main(void) {
     char want[1200], have[1200], num[16], uid[16]; struct utsname u; struct snd_ctl_card_info ci;
     kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     umask(022);        /* as systemd gives Aurora's service; init's 077 would shut the audio HAL out of the shared folder */
+    say_why();
     if (spk_conf_load(&c)) { say("no speaker description for this Mac; the speakers stay off"); rest(); }
     int f = open("/proc/device-tree/compatible", O_RDONLY | O_CLOEXEC); ssize_t r = f < 0 ? -1 : read(f, have, 64);
     if (f >= 0) close(f);

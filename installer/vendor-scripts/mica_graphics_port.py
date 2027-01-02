@@ -163,11 +163,11 @@ on post-fs
  add('etc/selinux/vendor_seapp_contexts',original('etc/selinux/vendor_seapp_contexts').rstrip(b'\n')+b'\nuser=_app seinfo=inquiline name=org.inquiline.android domain=inquiline_app type=app_data_file levelFrom=all\n','vendor_configs_file')
  # Speakers: Aurora Silicon's speakerguardd holds them (boot/speaker). This Mac's description comes
  # from the installer (inqnative/speaker.py); without one the speakers stay off, the rest works.
- # mic.bin is the built-in microphones', for libmacmic.
+ # mic.bin is the built-in microphones', for libmacmic. off.txt says why one of them is missing.
  SPK=GUEST/'speaker'
  for n in ('inq-speakerguard','speakerguardd'):
   add('bin/'+n,(SPK/n).read_bytes(),'inquiline_speaker_exec',0o755)
- for n in ('params.bin','wiring.conf','mic.bin'):
+ for n in ('params.bin','wiring.conf','mic.bin','off.txt'):
   if (SPK/n).exists():add('etc/speakerguardd/'+n,(SPK/n).read_bytes(),'vendor_configs_file',0o644)
  add('etc/init/inq-speakerguard.rc',b'''service vendor.inq-speakerguard /vendor/bin/inq-speakerguard
     user root
@@ -230,6 +230,9 @@ on post-fs-data
  # what the link starts with; a device that asks for another rate still gets it.
  props['bluetooth.core.le.min_connection_interval_relaxed']='12'
  props['bluetooth.core.le.max_connection_interval_relaxed']='12'
+ # Headset microphone: the Mac's Bluetooth chip answers the newer call setup command with the
+ # older command's number, and Android's Bluetooth aborts on the mismatch. Use the older command.
+ props['bluetooth.sco.disable_enhanced_connection']='true'
  # Apple silicon runs Linux KVM, not Qualcomm's Gunyah: no protected VMs, so no Trusty
  # security VM (KeyMint and Gatekeeper are the software ones). The stock values make init
  # start the Trusty VM launcher again and again; it aborts each time.
