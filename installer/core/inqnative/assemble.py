@@ -11,7 +11,7 @@ then written back into super (vendor.py). Nothing of Google's or Apple's ships i
 """
 import json, re, subprocess
 from pathlib import Path
-from . import devicetree, events, sepolicy, speaker
+from . import devicetree, events, sepolicy, speaker, stage2
 
 def device():
     """This Mac's board, e.g. "j415"."""
@@ -25,6 +25,18 @@ def battery():
     """Whether this Mac runs on a battery. Macs without one still list the battery's driver, marked as not installed."""
     out = subprocess.run(["ioreg", "-rc", "AppleSmartBattery", "-w0"], capture_output=True, text=True, errors="replace").stdout
     return '"BatteryInstalled" = Yes' in out
+
+def starts_fast():
+    """Whether this Mac starts on a big core, as M4 and later do. Linux then numbers that core's group first."""
+    out = subprocess.run(["ioreg", "-p", "IODeviceTree", "-r", "-n", "cpus", "-l", "-w0"], capture_output=True, text=True, errors="replace").stdout
+    cores = [(re.search(r'"cluster-type" = <"(\w)">', c), '"state" = <"running">' in c) for c in re.split(r"\+-o cpu\d+@", out)[1:]]
+    kinds = [(k[1], on) for k, on in cores if k]
+    return any(on and k != kinds[0][0] for k, on in kinds)
+
+def power_profile(kit, dt):
+    """The name of this Mac's file in guest/overlay/power, or "": none is needed without a battery."""
+    name = f"t{stage2.chip(dt) or 0:04x}" + ("-fast" if starts_fast() else "")
+    return name if battery() and (Path(kit) / "guest/overlay/power" / (name + ".apk")).exists() else ""
 
 def wifi_board():
     """This Mac's radio module ("snake"), as Apple's device tree names it."""
@@ -85,6 +97,7 @@ def build_vendor(kit, tools, python, stock_vendor, fw, files, work, super_src, s
            "GOOGLEBOOK_APPLE_FIRMWARE": str(apple), "INQUILINE_SEPOLICY": str(work / "sepolicy"),
            "INQ_TEST": str(test) if test.exists() else "",
            "INQ_MOTION": "1" if motion else "", "INQ_BATTERY": "1" if battery() else "", "INQ_CHIP": chip(), "INQ_CPU": json.dumps(cpu),
+           "INQ_POWER": power_profile(kit, dt),
            "INQ_HEAT": json.dumps(heat),
            # MacBook Neo, for now: its external display stays black since the drivers' detailed messages are switched on.
            # Not proven; without them we see whether they are the reason.

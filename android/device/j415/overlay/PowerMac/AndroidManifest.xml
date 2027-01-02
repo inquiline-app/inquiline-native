@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the processor of this Mac draws at each speed, so that Settings can share the battery's use
+     among the apps. gb/power_profile.py writes one per chip from Aurora's device trees. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.inquiline.overlay.power">
+    <overlay android:targetPackage="android"
+             android:isStatic="true" android:priority="10" />
+    <application android:hasCode="false" />
+</manifest>

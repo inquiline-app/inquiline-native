@@ -1,5 +1,5 @@
 diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
-index 8a35a73f..c2da4a83 100644
+index 8a35a73f..90f70ac0 100644
 --- a/audio/aidl/default/ModulePrimary.cpp
 +++ b/audio/aidl/default/ModulePrimary.cpp
 @@ -33,6 +33,7 @@ using aidl::android::hardware::audio::common::isBitPositionFlagSet;
@@ -22,22 +22,29 @@ index 8a35a73f..c2da4a83 100644
  ndk::ScopedAStatus ModulePrimary::getTelephony(std::shared_ptr<ITelephony>* _aidl_return) {
      if (!mTelephony) {
          mTelephony = ndk::SharedRefBase::make<Telephony>();
-@@ -154,7 +160,13 @@ int32_t ModulePrimary::getNominalLatencyMs(const AudioPortConfig& portConfig) {
-     // the virtual Android device implementation to pass CTS. Hardware implementations
-     // should have significantly lower latency.
-     static constexpr int32_t kStandardLatencyMs = 85;
+@@ -150,11 +156,16 @@ ndk::ScopedAStatus ModulePrimary::createMmapBuffer(const AudioPortConfig& portCo
+ 
+ int32_t ModulePrimary::getNominalLatencyMs(const AudioPortConfig& portConfig) {
+     static constexpr int32_t kLowLatencyMs = 10;
+-    // 85 ms is chosen considering 4096 frames @ 48 kHz. This is the value which allows
+-    // the virtual Android device implementation to pass CTS. Hardware implementations
+-    // should have significantly lower latency.
+-    static constexpr int32_t kStandardLatencyMs = 85;
 -    return hasMmapFlag(portConfig.flags.value()) ? kLowLatencyMs : kStandardLatencyMs;
++    // Apps get the microphone in pieces of this length. Calls work with 10 and 20 ms; the 85 ms
++    // of the virtual Android device reached them as one late lump after the other.
++    static constexpr int32_t kInputLatencyMs = 20;
 +    // The framework takes one HAL buffer from every app at once, so an app whose own buffer is
 +    // smaller gets silence for the rest. Below the normal mixer's 20 ms the framework also
 +    // starts its fast mixer, which serves low latency apps every HAL buffer.
 +    static constexpr int32_t kOutputLatencyMs = 10;
 +    const auto& flags = portConfig.flags.value();
 +    if (hasMmapFlag(flags)) return kLowLatencyMs;
-+    return flags.getTag() == AudioIoFlags::output ? kOutputLatencyMs : kStandardLatencyMs;
++    return flags.getTag() == AudioIoFlags::output ? kOutputLatencyMs : kInputLatencyMs;
  }
  
  ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig& in_config,
-@@ -169,4 +181,21 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
+@@ -169,4 +180,21 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
      return ndk::ScopedAStatus::ok();
  }
  
@@ -60,7 +67,7 @@ index 8a35a73f..c2da4a83 100644
 +
  }  // namespace aidl::android::hardware::audio::core
 diff --git a/audio/aidl/default/alsa/StreamAlsaBase.cpp b/audio/aidl/default/alsa/StreamAlsaBase.cpp
-index d0676b0b..36b75db1 100644
+index d0676b0b..4cb322ed 100644
 --- a/audio/aidl/default/alsa/StreamAlsaBase.cpp
 +++ b/audio/aidl/default/alsa/StreamAlsaBase.cpp
 @@ -126,7 +126,8 @@ ndk::ScopedAStatus StreamAlsaBase::setGain(float gain) {
@@ -69,21 +76,22 @@ index d0676b0b..36b75db1 100644
              proxy = alsa::openProxyForAttachedDevice(
 -                    device, const_cast<struct pcm_config*>(&mConfig.value()), mBufferSizeFrames);
 +                    device, const_cast<struct pcm_config*>(&mConfig.value()),
-+                    mIsInput ? mBufferSizeFrames : 4 * mBufferSizeFrames);
++                    4 * mBufferSizeFrames);
          }
          if (proxy.get() == nullptr) {
              return ::android::NO_INIT;
 diff --git a/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp b/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp
-index d727dae3..14b5ae30 100644
+index d727dae3..259b0955 100644
 --- a/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp
 +++ b/audio/aidl/default/alsa/StreamAlsaNonBlock.cpp
-@@ -42,7 +42,8 @@ std::optional<struct pcm_config> StreamAlsaNonBlock::generatePcmConfig(StreamCon
+@@ -42,7 +42,9 @@ std::optional<struct pcm_config> StreamAlsaNonBlock::generatePcmConfig(StreamCon
      auto config = alsa::getPcmConfig(*context, kIsInput);
      if (!config) return config;
      config->period_size = context->getBufferSizeInFrames();
 -    config->period_count = 2;
-+    // Output buffers are short; eight of them (80 ms) in the ring cover a late writer.
-+    config->period_count = kIsInput ? 2 : 8;
++    // Buffers are short; eight of them in the ring (80 ms of output, 160 ms of input) cover a
++    // late writer or reader.
++    config->period_count = 8;
      if (!kIsInput) {
          // Prevent kernel stalls from XRUN recovery: disable the stop threshold
          // and rely on the ALSA driver to automatically insert silence on underrun.

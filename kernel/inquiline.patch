@@ -2859,6 +2859,215 @@ index 577eb9e9e..08c7966a3 100644
  	dai_drivers = devm_kzalloc(
  		&pdev->dev, sizeof(*dai_drivers) * 2 * nclusters, GFP_KERNEL);
  	if (!dai_drivers)
+diff --git a/sound/soc/codecs/cs42l84.c b/sound/soc/codecs/cs42l84.c
+index 89be6e4bf..60f0f0194 100644
+--- a/sound/soc/codecs/cs42l84.c
++++ b/sound/soc/codecs/cs42l84.c
+@@ -46,6 +46,15 @@
+ #include "cs42l84.h"
+ #include "cirrus_legacy.h"
+ 
++/*
++ * A plug can rest just short of its seat for longer than the tip sense
++ * debounce. No microphone shows there, and the last bit of travel need not
++ * change either plug sense again. So keep looking for a while after the plug
++ * went in, for as long and as often as wcd-mbhc-v2.c does on phones.
++ */
++#define CS42L84_HS_RECHECK_TIME_MS	3000
++#define CS42L84_HS_RECHECK_MS		180
++
+ /* A remote button edge held back since @since, see cs42l84_remote_hold() */
+ struct cs42l84_remote_edge {
+ 	int button;
+@@ -106,6 +115,8 @@ struct cs42l84_private {
+ 	struct cs42l84_remote_edge remote_held[CS42L84_REMOTE_HELD_MAX];
+ 	unsigned int remote_held_count;
+ 	struct delayed_work remote_poll_work;
++	struct delayed_work hs_recheck_work;
++	unsigned long hs_recheck_until;
+ 	struct cs42l84_dcid_result dcid;
+ 	unsigned int dcid_generation;
+ 	unsigned long *written_regs;
+@@ -1727,17 +1738,21 @@ static unsigned int cs42l84_detect_mic(struct cs42l84_private *cs42l84,
+ 	return reg & 0b11;
+ }
+ 
+-static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
++/*
++ * Look for a microphone once. True leaves it biased, with the headset ground
++ * on the pin @sw selects; false leaves the bias off and both pins grounded.
++ * Called with irq_lock held.
++ */
++static bool cs42l84_find_mic(struct cs42l84_private *cs42l84, unsigned int *sw)
+ {
+ 	static const unsigned int legs[] = {
+ 		CS42L84_HS_SWITCH_GND_HS3,
+ 		CS42L84_HS_SWITCH_GND_HS4,
+ 	};
+ 	unsigned int status = CS42L84_HS_DET_OPEN;
+-	unsigned int sw = CS42L84_HS_SWITCH_GND_BOTH;
+ 	int i;
+ 
+-	cs42l84_remote_stop(cs42l84);
++	*sw = CS42L84_HS_SWITCH_GND_BOTH;
+ 
+ 	/* Power up HSBIAS */
+ 	regmap_update_bits(cs42l84->regmap,
+@@ -1765,7 +1780,7 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ 	for (i = 0; i < ARRAY_SIZE(legs); i++) {
+ 		status = cs42l84_detect_mic(cs42l84, legs[i]);
+ 		if (status == CS42L84_HS_DET_LOAD) {
+-			sw = legs[i];
++			*sw = legs[i];
+ 			break;
+ 		}
+ 	}
+@@ -1777,20 +1792,27 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ 
+ 	if (status == CS42L84_HS_DET_LOAD) {
+ 		dev_dbg(cs42l84->dev, "Detected mic, ground on HS%d\n",
+-			sw == CS42L84_HS_SWITCH_GND_HS3 ? 3 : 4);
+-		cs42l84->hs_type = SND_JACK_HEADSET;
+-	} else {
+-		/* Power down HSBIAS */
+-		regmap_update_bits(cs42l84->regmap,
+-			CS42L84_MISC_DET_CTL,
+-			CS42L84_MISC_DET_CTL_HSBIAS_CTL,
+-			FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1)); /* 0.0 V */
+-		/* No microphone: ground both pins, whichever is the return */
+-		regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, sw);
+-		cs42l84->hs_type = SND_JACK_HEADPHONE;
+-		dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
++			*sw == CS42L84_HS_SWITCH_GND_HS3 ? 3 : 4);
++		return true;
+ 	}
+ 
++	/* Power down HSBIAS */
++	regmap_update_bits(cs42l84->regmap,
++		CS42L84_MISC_DET_CTL,
++		CS42L84_MISC_DET_CTL_HSBIAS_CTL,
++		FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1)); /* 0.0 V */
++	/* No microphone: ground both pins, whichever is the return */
++	regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, *sw);
++	dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
++	return false;
++}
++
++/* Measure and report what was found. Called with irq_lock held. */
++static void cs42l84_report_hs(struct cs42l84_private *cs42l84, int hs_type,
++			      unsigned int sw)
++{
++	cs42l84->hs_type = hs_type;
++
+ 	/* DCID measures against the pin that carries the headset ground */
+ 	cs42l84->hs_gnd_sel = sw == CS42L84_HS_SWITCH_GND_HS4 ?
+ 			      CS42L84_DCID_GND_HS4 : CS42L84_DCID_GND_HS3;
+@@ -1817,6 +1839,59 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ 		cs42l84_remote_start(cs42l84);
+ }
+ 
++/* Called with irq_lock held. */
++static void cs42l84_queue_hs_recheck(struct cs42l84_private *cs42l84)
++{
++	if (time_before(jiffies, cs42l84->hs_recheck_until))
++		mod_delayed_work(system_freezable_wq, &cs42l84->hs_recheck_work,
++				 msecs_to_jiffies(CS42L84_HS_RECHECK_MS));
++}
++
++static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
++{
++	unsigned int sw;
++	bool mic;
++
++	cs42l84_remote_stop(cs42l84);
++
++	mic = cs42l84_find_mic(cs42l84, &sw);
++	cs42l84_report_hs(cs42l84, mic ? SND_JACK_HEADSET : SND_JACK_HEADPHONE, sw);
++	if (cs42l84->hs_type == SND_JACK_HEADPHONE)
++		cs42l84_queue_hs_recheck(cs42l84);
++}
++
++/* A plug went in: detect what it is. Called with irq_lock held. */
++static void cs42l84_plugged_in(struct cs42l84_private *cs42l84)
++{
++	cs42l84->hs_recheck_until = jiffies +
++				    msecs_to_jiffies(CS42L84_HS_RECHECK_TIME_MS);
++	cs42l84_detect_hs(cs42l84);
++}
++
++/*
++ * Headphones without a microphone were reported: look whether one shows now
++ * that the plug had time to seat.
++ */
++static void cs42l84_hs_recheck(struct work_struct *work)
++{
++	struct cs42l84_private *cs42l84 = container_of(to_delayed_work(work),
++							struct cs42l84_private,
++							hs_recheck_work);
++	unsigned int sw;
++
++	guard(mutex)(&cs42l84->irq_lock);
++
++	/* Unplugged, or on its way out: the interrupt reports that. */
++	if (cs42l84->hs_type != SND_JACK_HEADPHONE ||
++	    !cs42l84_sense_plugged(cs42l84))
++		return;
++
++	if (cs42l84_find_mic(cs42l84, &sw))
++		cs42l84_report_hs(cs42l84, SND_JACK_HEADSET, sw);
++	else
++		cs42l84_queue_hs_recheck(cs42l84);
++}
++
+ static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
+ {
+ 	cs42l84_remote_stop(cs42l84);
+@@ -1888,7 +1963,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
+ 		case CS42L84_PLUG:
+ 			dev_dbg(cs42l84->dev, "Plug event (ring sense)\n");
+ 			cs42l84->tip_state = CS42L84_PLUG;
+-			cs42l84_detect_hs(cs42l84);
++			cs42l84_plugged_in(cs42l84);
+ 			break;
+ 		case CS42L84_UNPLUG:
+ 			dev_dbg(cs42l84->dev, "Unplug event (ring sense)\n");
+@@ -1923,7 +1998,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
+ 			case CS42L84_PLUG:
+ 				dev_dbg(cs42l84->dev, "Plug event\n");
+ 
+-				cs42l84_detect_hs(cs42l84);
++				cs42l84_plugged_in(cs42l84);
+ 
+ 				/*
+ 				 * Check the tip sense status again, and possibly invalidate
+@@ -2128,6 +2203,11 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
+ 					   cs42l84_remote_poll);
+ 	if (ret)
+ 		return ret;
++	ret = devm_delayed_work_autocancel(&i2c_client->dev,
++					   &cs42l84->hs_recheck_work,
++					   cs42l84_hs_recheck);
++	if (ret)
++		return ret;
+ 
+ 	/* Reset the Device */
+ 	cs42l84->reset_gpio = devm_gpiod_get_optional(&i2c_client->dev,
+@@ -2261,6 +2341,7 @@ static void cs42l84_i2c_remove(struct i2c_client *i2c_client)
+ 	if (i2c_client->irq)
+ 		free_irq(i2c_client->irq, cs42l84);
+ 
++	cancel_delayed_work_sync(&cs42l84->hs_recheck_work);
+ 	cancel_delayed_work_sync(&cs42l84->remote_poll_work);
+ 
+ 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
+@@ -2480,6 +2561,7 @@ static int cs42l84_power_down(struct device *dev)
+ 
+ 	if (i2c_client->irq)
+ 		disable_irq(i2c_client->irq);
++	cancel_delayed_work_sync(&cs42l84->hs_recheck_work);
+ 	cancel_delayed_work_sync(&cs42l84->remote_poll_work);
+ 
+ 	mutex_lock(&cs42l84->irq_lock);
 diff --git a/tools/asahi/backlight-coldboot-tests.py b/tools/asahi/backlight-coldboot-tests.py
 index 58b2e5449..ccb2f8066 100755
 --- a/tools/asahi/backlight-coldboot-tests.py

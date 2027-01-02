@@ -250,6 +250,8 @@ on post-fs-data
  # A Mac without a battery: no battery icon in the status bar, which would say 0 %.
  if not os.environ['INQ_BATTERY']:add('overlay/SystemUIMacNoBattery.apk',(GUEST/'overlay/SystemUIMacNoBattery.apk').read_bytes(),'vendor_overlay_file',0o644)
  if not os.environ['INQ_BATTERY']:add('overlay/SetupWizardMacNoBattery.apk',(GUEST/'overlay/SetupWizardMacNoBattery.apk').read_bytes(),'vendor_overlay_file',0o644)
+ # What this Mac's processor draws at each speed, for the battery use of each app in Settings. Google's file is for its own laptop.
+ if os.environ['INQ_POWER']:add('overlay/PowerMac.apk',(GUEST/'overlay/power'/(os.environ['INQ_POWER']+'.apk')).read_bytes(),'vendor_overlay_file',0o644)
  text=original('build.prop').decode();lines=[l for l in text.splitlines() if l.split('=',1)[0] not in props]
  lines += ['# This Mac.']+[k+'='+v for k,v in props.items()]
  add('build.prop',('\n'.join(lines)+'\n').encode(),'vendor_file',0o600)
